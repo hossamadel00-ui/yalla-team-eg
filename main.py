@@ -222,7 +222,7 @@ COUNTER_APP_USER_MODEL_ID = "YallaTeamEG.WorkCounter"   # must match the install
 #   {"version": "1.0.1", "url": "https://github.com/.../YallaTeam_Setup.exe",
 #    "notes": "optional: what is new"}
 # ---------------------------------------------------------------------
-APP_VERSION = "1.0.27"
+APP_VERSION = "1.0.28"
 UPDATE_INFO_URL = "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 10
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60
@@ -402,6 +402,42 @@ def _trim_log_file():
         safe_print(f"[ERROR] Could not trim log.txt: {e}")
 
 
+# 1.0.28: log.txt no longer keeps the TEXT of translations / copied text (it
+# could hold passwords or private messages that someone copied). Only the
+# fact that it happened and how long it was are written. The window's
+# "Translations" tab still shows the text while the program is open.
+_LOG_PRIVATE_EVENTS = {
+    "Selection translated", "Typed text translated", "Auto-popup translation",
+    "Retry succeeded", "Select-translate", "Text copied from the screen", "Captured sentence",
+}
+_LOG_HEADER_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] [A-Z]+ - (.*)$")
+
+
+def _scrub_log_text_once():
+    """One time only: remove the translated text that older versions wrote to log.txt."""
+    try:
+        if _load_config().get("log_text_scrubbed"):
+            return
+        if os.path.exists(LOG_FILE_PATH):
+            with _log_file_lock:
+                out, hiding = [], False
+                with open(LOG_FILE_PATH, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        m = _LOG_HEADER_RE.match(line.rstrip("\n"))
+                        if m:
+                            hiding = m.group(1).strip() in _LOG_PRIVATE_EVENTS
+                            out.append(line)
+                            if hiding:
+                                out.append("    (text removed)\n")
+                        elif not hiding:
+                            out.append(line)
+                with open(LOG_FILE_PATH, "w", encoding="utf-8") as f:
+                    f.writelines(out)
+        _save_config(log_text_scrubbed=True)
+    except Exception as e:
+        safe_print(f"[ERROR] Could not clean log.txt: {e}")
+
+
 def _append_log_to_file(level: str, where: str, cause: str, quick_fix: str):
     """
     Append one notification entry to log.txt (plain text, same shape
@@ -412,6 +448,8 @@ def _append_log_to_file(level: str, where: str, cause: str, quick_fix: str):
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
         stamp = datetime.now().strftime(LOG_TIMESTAMP_FORMAT)
+        if where in _LOG_PRIVATE_EVENTS and cause and where != "Captured sentence":
+            cause = f"{len(cause)} chars (text not saved)"
         with _log_file_lock:
             with open(LOG_FILE_PATH, "a", encoding="utf-8") as f:
                 f.write(f"[{stamp}] {level} - {where}\n")
@@ -2350,7 +2388,9 @@ def _translate_selection_auto_direction(sentence: str, previous_clipboard):
     back over the selection. Does not touch, and is not affected by,
     the older typed-buffer + trigger-key (F3) flow at all.
     """
-    direction = f"ar-{_target_language}" if ARABIC_CHAR_PATTERN.search(sentence) else f"{_target_language}-ar"
+    # 1.0.28: the selection may be in ANY language (Spanish, Turkish...), not only
+    # the language picked in Settings - let the engine detect it.
+    direction = f"ar-{_target_language}" if ARABIC_CHAR_PATTERN.search(sentence) else "auto-ar"
     _remember_job("select", sentence, direction)
     _working_show()
     try:
@@ -2444,7 +2484,7 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
     direction = f"ar-{_target_language}"
     _remember_job("typed", arabic_sentence, direction)
     safe_print(f"[INFO] Captured sentence ({len(arabic_sentence)} chars): {arabic_sentence!r}")
-    _append_log_to_file("INFO", "Captured sentence", f"{len(arabic_sentence)} chars: {arabic_sentence}", "")
+    _append_log_to_file("INFO", "Captured sentence", f"{len(arabic_sentence)} chars", "")
     _working_show()
     try:
         translated_text, fallback_info = _translate_with_fallback(arabic_sentence, direction)
@@ -2625,7 +2665,8 @@ def _auto_translate_and_popup(english_text: str):
     global _busy
     _busy = True
     try:
-        direction = f"{_target_language}-ar"
+        # 1.0.28: the copied text may be in ANY language - let the engine detect it.
+        direction = "auto-ar"
         _remember_job("popup", english_text, direction)
         try:
             translated_text, fallback_info = _translate_with_fallback(english_text, direction=direction)
@@ -2756,16 +2797,41 @@ _AI_FEW_SHOT = (
 )
 
 
+# 1.0.28: how every translation INTO Arabic is written (the tones are for
+# your own messages going out, never for what you read).
+_AI_ARABIC_STYLE = (
+    "Write the Arabic as simple, natural Egyptian colloquial Arabic (العامية المصرية), the way an "
+    "Egyptian player would explain the message to a friend. Convey the real MEANING and intent, "
+    "not a word-by-word translation. Turn slang, abbreviations and gamer shorthand into what they "
+    "mean (e.g. ngl = بصراحة, wsg = إيه الأخبار, omw = جاي في السكة, idk = مش عارف, tbh = بصراحة, "
+    "gg = لعب حلو, brb = راجع حالا). Keep game terms people already say in English as they are "
+    "(rally, R4, R5, VIP, server, event), and keep every number, name and nickname exactly."
+)
+
+
 def _build_ai_prompt(sentence: str, from_name: str, to_name: str) -> str:
     """The USER message shared by every AI engine (the rules live in _AI_SYSTEM_PROMPT)."""
-    tone = TONE_PRESETS.get(_translation_tone, TONE_PRESETS[DEFAULT_TONE])
+    if to_name == "Arabic":
+        tone = _AI_ARABIC_STYLE                      # 1.0.28: tones never apply to Arabic
+    else:
+        tone = TONE_PRESETS.get(_translation_tone, TONE_PRESETS[DEFAULT_TONE])
+        if to_name != "English":
+            # 1.0.28: the tone texts mention English slang - keep the answer in the target language.
+            tone += (f" Write the whole answer in {to_name}: where this style mentions English "
+                     f"slang, use the {to_name} equivalent instead. Never switch to English.")
     examples = _AI_FEW_SHOT if (from_name, to_name) == ("Arabic", "English") else ""
     if examples and _translation_tone not in ("normal", "casual"):
         # The examples are in a neutral register: make sure they do not pull the
         # gamer / street styles back to plain English.
         examples += "(The examples only show the meaning - write YOUR answer in the Style above.)\n"
+    if from_name == "auto":
+        # 1.0.28: copied/selected text can be in any language (Spanish, Turkish...).
+        header = (f"The text can be in ANY language (detect it yourself). "
+                  f"Translate it into {to_name}.\n")
+    else:
+        header = f"Translate from {from_name} to {to_name}.\n"
     return (
-        f"Translate from {from_name} to {to_name}.\n"
+        f"{header}"
         f"Style: {tone}\n"
         f"{examples}"
         f"Now translate this text (output the translation only):\n"
@@ -2874,7 +2940,7 @@ def _translate_via_deepl(sentence: str, from_lang: str = "ar", to_lang: str = "e
     if not _deepl_api_key:
         raise RuntimeError("No DeepL API key is set. Open Settings and paste your key first.")
 
-    source_code = _DEEPL_SOURCE_LANG_CODES.get(from_lang, from_lang.upper())
+    source_code = None if from_lang == "auto" else _DEEPL_SOURCE_LANG_CODES.get(from_lang, from_lang.upper())
     target_code = _DEEPL_TARGET_LANG_CODES.get(to_lang, to_lang.upper())
 
     translator = deepl.Translator(_deepl_api_key)
@@ -4220,6 +4286,10 @@ def _open_settings_window():
     tk.Button(
         advanced_tab, text="What's new - إيه الجديد", font=("Arial", 10),
         command=lambda: _show_whats_new(win)
+    ).pack(anchor="w", padx=15, pady=(0, 6))
+    tk.Button(
+        advanced_tab, text="Guide - شرح البرنامج", font=("Arial", 10),
+        command=lambda: _show_onboarding(win)
     ).pack(anchor="w", padx=15, pady=(0, 6))
 
     tk.Label(
@@ -7876,6 +7946,14 @@ def _ensure_counter_shortcut():
 # Keep the newest version first. Plain Egyptian Arabic for the players.
 # =========================================================================
 WHATS_NEW = [
+    ("1.0.28", [
+        "🌍 ترجمة رسايل الناس لعربي (Alt+2 و Alt+3) بقت شغالة مع أي لغة: إسباني، تركي، روسي... "
+        "البرنامج بيعرف اللغة لوحده.",
+        "🗣️ الترجمة العربي بقت بالعامية المصرية البسيطة وبتوصّل المعنى، والاختصارات زي ngl و omw بتتشرح بمعناها.",
+        "🎭 أسلوب الترجمة (street و gamer...) بقى بيأثر على كلامك انت بس، مش على الترجمة اللي بتقراها.",
+        "🔒 ملف السجل log.txt مبقاش بيحفظ نص الترجمات ولا الكلام المنسوخ، واللي كان محفوظ قبل كده اتمسح.",
+        "📖 شرح للبرنامج خطوة بخطوة - تلاقيه تاني من القايمة اللي جنب الساعة: شرح البرنامج.",
+    ]),
     ("1.0.27", [
         "↩️ رجّعنا طريقة كتابة الترجمة القديمة، عشان الإصدار اللي فات كان بيخلّي Alt+1 يقف بعد شوية.",
     ]),
@@ -7951,18 +8029,164 @@ def _show_whats_new(parent=None):
         safe_print(f"[WARNING] Could not show 'What's new': {e}")
 
 
+# =========================================================================
+# 1.0.28: first-run guide ("شرح البرنامج")
+# Shown ONCE to everybody after this update, then to every new install.
+# Re-open it any time from the tray menu or Settings > Advanced.
+# =========================================================================
+_onboarding_window = None
+
+
+def _onboarding_pages():
+    k = lambda key: (key or "").upper() or "-"
+    return [
+        ("أهلًا بيك في YallaTeam 👋",
+         "البرنامج ده بيترجملك وانت بتكتب في أي برنامج، وخصوصًا شات اللعبة على BlueStacks.\n\n"
+         "بتكتب عربي عادي، والبرنامج يمسحه ويكتب مكانه الترجمة بالإنجليزي "
+         "(أو اللغة اللي تختارها). وبيترجملك كمان رسايل الناس لعربي، بأي لغة كانت.\n\n"
+         "دوس \"التالي\" وفي دقيقة هتعرف كل حاجة."),
+        ("الاختصارات ⌨️",
+         f"• {k(_trigger_key)}: اكتب رسالتك عربي ودوس {k(_trigger_key)}، العربي يتمسح والترجمة تتكتب مكانه.\n\n"
+         f"• {k(_popup_trigger_key)}: يشغّل أو يقفل الترجمة التلقائية. وهي شغالة، أي كلام تنسخه "
+         "بأي لغة هتظهرلك ترجمته العربي في نافذة صغيرة جنب الماوس.\n\n"
+         f"• {k(_select_trigger_key)}: حدّد أي كلام بالماوس ودوس {k(_select_trigger_key)}، يتترجم مكانه.\n\n"
+         f"• {k(_ocr_trigger_key)}: حدّد حتة من الشاشة بالماوس، والكلام اللي فيها يتنسخ وتلصقه بـ Ctrl+V."),
+        ("الإعدادات ⚙️",
+         "• المحرك: عشان أحسن ترجمة استخدم Gemini وحط مفتاحه في الإعدادات.\n\n"
+         "• اللغة: اختار اللغة اللي عايز تترجم كلامك ليها.\n\n"
+         "• الأسلوب: عادي، رسمي، gamer، street... ده بيغيّر شكل كلامك انت وهو طالع بس. "
+         "الترجمة اللي بتقراها بتيجي دايمًا بالعربي المصري البسيط.\n\n"
+         "تقدر تفتح الإعدادات من الزرار اللي تحت."),
+        ("في اللعبة 🎮",
+         "• منع إرسال العربي: لو دوست Enter أو سهم الإرسال والكلام لسه عربي، الرسالة مش هتتبعت، "
+         "والبرنامج هيترجمها لوحده. دوس Enter تاني وهتتبعت. (من تبويب Game في الإعدادات)\n\n"
+         "• يلا نشتغل ⏱️: أيقونة الساعة اللي على الديسكتوب. تايمر للشغل، وبيعد الرسايل اللي بتبعتها في الشات."),
+        ("جاهز ✅",
+         "البرنامج شغّال دلوقتي جنب الساعة، تحت على اليمين.\n\n"
+         "كليك يمين على أيقونته وهتلاقي الإعدادات، وتشغيل أو إيقاف البرنامج، "
+         "و\"شرح البرنامج\" لو حبيت تشوف الشرح ده تاني.\n\n"
+         "يلا بينا 💪"),
+    ]
+
+
+def _show_onboarding(parent=None, on_close=None):
+    """The step-by-step guide. MUST run on the Tk main thread."""
+    global _onboarding_window
+    try:
+        if _onboarding_window is not None and _onboarding_window.winfo_exists():
+            _onboarding_window.deiconify()
+            _onboarding_window.lift()
+            _onboarding_window.focus_force()
+            return
+    except Exception:
+        pass
+    try:
+        pages = _onboarding_pages()
+        win = tk.Toplevel(parent or _root)
+        _onboarding_window = win
+        win.title("شرح البرنامج - YallaTeam")
+        win.resizable(False, False)
+        win.geometry("520x470")
+        state = {"i": 0, "closed": False}
+
+        title = tk.Label(win, font=("Segoe UI", 16, "bold"), anchor="e", justify="right")
+        title.pack(fill="x", padx=20, pady=(18, 6))
+        body = tk.Label(win, font=("Segoe UI", 11), anchor="ne", justify="right", wraplength=470)
+        body.pack(fill="both", expand=True, padx=20)
+        extra = tk.Frame(win)
+        extra.pack(fill="x", padx=20)
+        settings_btn = tk.Button(extra, text="افتح الإعدادات", width=16,
+                                 command=lambda: _open_settings_window())
+        _style_button(settings_btn, "neutral")
+        step = tk.Label(win, font=("Segoe UI", 9), fg="gray")
+        step.pack(pady=(6, 2))
+        nav = tk.Frame(win)
+        nav.pack(fill="x", padx=20, pady=(4, 16))
+
+        def close():
+            if state["closed"]:
+                return
+            state["closed"] = True
+            _save_config(onboarding_done=True)
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+            if on_close:
+                try:
+                    on_close()
+                except Exception:
+                    pass
+
+        def show(i):
+            state["i"] = i
+            t, b = pages[i]
+            title.config(text=t)
+            body.config(text=b)
+            step.config(text=f"{i + 1} / {len(pages)}")
+            back_btn.config(state="normal" if i > 0 else "disabled")
+            last = i == len(pages) - 1
+            next_btn.config(text="ابدأ" if last else "التالي")
+            skip_btn.pack_forget() if last else skip_btn.pack(side="left")
+            if i == 2:
+                settings_btn.pack(anchor="e", pady=(0, 4))
+            else:
+                settings_btn.pack_forget()
+
+        def nxt():
+            if state["i"] >= len(pages) - 1:
+                close()
+            else:
+                show(state["i"] + 1)
+
+        # Right-to-left: "next" on the left, "back" on the right.
+        next_btn = tk.Button(nav, text="التالي", width=12, command=nxt)
+        _style_button(next_btn, "primary")
+        next_btn.pack(side="left", padx=(0, 6))
+        skip_btn = tk.Button(nav, text="تخطي", width=10, command=close)
+        _style_button(skip_btn, "neutral")
+        back_btn = tk.Button(nav, text="السابق", width=12, command=lambda: show(max(0, state["i"] - 1)))
+        _style_button(back_btn, "neutral")
+        back_btn.pack(side="right")
+
+        win.protocol("WM_DELETE_WINDOW", close)
+        show(0)
+        _theme_apply_to(win)
+        _set_dark_titlebar(win, _theme_name == "dark")
+        win.lift()
+        win.focus_force()
+    except Exception as e:
+        safe_print(f"[WARNING] Could not show the guide: {e}")
+        if on_close:
+            try:
+                on_close()
+            except Exception:
+                pass
+
+
 def _maybe_show_whats_new():
     """First start after an update: show 'What's new' once. (A brand-new install shows nothing.)"""
     try:
         seen = str(_load_config().get("last_seen_version", "") or "")
     except Exception:
         seen = ""
+    show_new = False
     if seen != APP_VERSION:
         _save_config(last_seen_version=APP_VERSION)
         if seen and _version_tuple(seen) < _version_tuple(APP_VERSION):
-            _show_whats_new()
+            show_new = True
         elif not seen and _saved_config:
-            _show_whats_new()      # updated from a version that did not remember this yet
+            show_new = True        # updated from a version that did not remember this yet
+    # 1.0.28: the guide comes first (once for everybody, then for new installs);
+    # "What's new" opens right after it is closed.
+    try:
+        guide_done = bool(_load_config().get("onboarding_done", False))
+    except Exception:
+        guide_done = True
+    if not guide_done:
+        _show_onboarding(on_close=_show_whats_new if show_new else None)
+    elif show_new:
+        _show_whats_new()
 
 
 def _version_tuple(text: str):
@@ -8179,6 +8403,7 @@ def _build_tray_icon():
         pystray.MenuItem("Copy text from screen - نسخ كلام من الشاشة",
                          lambda icon, item: _on_ocr_trigger_pressed()),
         pystray.MenuItem("Settings...", _tray_open_settings),
+        pystray.MenuItem("Guide - شرح البرنامج", lambda icon, item: _ui_call(_show_onboarding)),
         pystray.MenuItem("Check for updates", lambda icon, item: _check_for_update_manual()),
         pystray.MenuItem("Exit", _tray_exit),
     )
@@ -8880,6 +9105,7 @@ def main():
     # ("يلا نشتغل" runs as its own program now: see _counter_main / "--counter".)
     _guard_start()   # block sending untranslated Arabic in the game (Settings > Game)
     _refresh_usage(force=True)
+    threading.Thread(target=_scrub_log_text_once, daemon=True).start()   # 1.0.28
     _root.after(1500, _maybe_show_whats_new)   # first start after an update: "What's new"
     threading.Thread(target=_ensure_counter_shortcut, daemon=True).start()   # once: "يلا نشتغل" icon
     _root.after(5000, _schedule_update_checks)  # first update check ~5s after launch
