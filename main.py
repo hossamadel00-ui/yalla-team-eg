@@ -222,7 +222,7 @@ COUNTER_APP_USER_MODEL_ID = "YallaTeamEG.WorkCounter"   # must match the install
 #   {"version": "1.0.1", "url": "https://github.com/.../YallaTeam_Setup.exe",
 #    "notes": "optional: what is new"}
 # ---------------------------------------------------------------------
-APP_VERSION = "1.0.28"
+APP_VERSION = "1.0.29"
 UPDATE_INFO_URL = "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 10
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60
@@ -672,6 +672,29 @@ if _IS_WINDOWS:
         wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
 
 
+# =========================================================================
+# 1.0.29: the volume bug (every Alt+1 / Alt+3 lowered the volume by 2%).
+# -------------------------------------------------------------------------
+# Sending Ctrl+C as the text "ctrl+c" makes the keyboard library look the
+# letter "c" up BY NAME. It builds that name table from the keyboard layout
+# that is active when the program starts. With the ARABIC layout active, the
+# media key "Volume Down" (same scan code as C, 0x2E, but extended) ends up
+# FIRST in the list for "c", so Ctrl+C went out as Ctrl+Volume-Down.
+# ("b" = Volume Up and "d" = Mute share the same problem.)
+# Fix: send these shortcuts by their physical scan codes, which always map to
+# the real letter keys, whatever the layout. Same sending method as before.
+# =========================================================================
+_SC_CTRL = 29          # left Ctrl
+_SC_A = 30
+_SC_C = 46
+_SC_V = 47
+_SC_BACKSPACE = 14
+_KEYS_CTRL_A = [_SC_CTRL, _SC_A]
+_KEYS_CTRL_C = [_SC_CTRL, _SC_C]
+_KEYS_CTRL_V = [_SC_CTRL, _SC_V]
+_KEYS_BACKSPACE = [_SC_BACKSPACE]
+
+
 def _get_clipboard_text():
     """
     Return the current clipboard text, or None if it's empty, isn't
@@ -1064,7 +1087,7 @@ def _paste_text_via_clipboard(text: str) -> bool:
             _set_clipboard_text(previous)
         return False
     time.sleep(0.05)
-    keyboard.send("ctrl+v")
+    keyboard.send(_KEYS_CTRL_V)
     time.sleep(0.25)  # let the target app read the clipboard before we restore it
     if previous is not None:
         _set_clipboard_text(previous)
@@ -2150,7 +2173,7 @@ def _try_get_selection():
     """
     previous = _get_clipboard_text()
     try:
-        keyboard.send("ctrl+c")
+        keyboard.send(_KEYS_CTRL_C)
         time.sleep(0.15)  # give the foreground app time to write the clipboard
         current = _get_clipboard_text()
     except Exception:
@@ -2369,7 +2392,7 @@ def _translate_selection(sentence: str, previous_clipboard):
 
     _set_clipboard_text(translated_text)
     time.sleep(0.05)
-    keyboard.send("ctrl+v")
+    keyboard.send(_KEYS_CTRL_V)
     time.sleep(0.05)
     _restore_clipboard(previous_clipboard)
 
@@ -2415,7 +2438,7 @@ def _translate_selection_auto_direction(sentence: str, previous_clipboard):
 
     _set_clipboard_text(translated_text)
     time.sleep(0.05)
-    keyboard.send("ctrl+v")
+    keyboard.send(_KEYS_CTRL_V)
     time.sleep(0.05)
     _restore_clipboard(previous_clipboard)
 
@@ -2514,14 +2537,14 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
 
     if _guard_clear_field and (app_name or "").lower() in _guard_apps:
         # Option: select the whole input box and delete it (never leaves a letter behind).
-        keyboard.send("ctrl+a")
+        keyboard.send(_KEYS_CTRL_A)
         time.sleep(max(key_delay, 0.06))
-        keyboard.send("backspace")
+        keyboard.send(_KEYS_BACKSPACE)
         time.sleep(max(key_delay, 0.06))
     else:
         delete_count = len(arabic_sentence)
         for _ in range(delete_count):
-            keyboard.send("backspace")
+            keyboard.send(_KEYS_BACKSPACE)
             time.sleep(key_delay)
 
     # Long translations are pasted in one go (faster and safer than typing
@@ -7946,6 +7969,9 @@ def _ensure_counter_shortcut():
 # Keep the newest version first. Plain Egyptian Arabic for the players.
 # =========================================================================
 WHATS_NEW = [
+    ("1.0.29", [
+        "🔊 اتصلّحت مشكلة الصوت اللي كان بيوطى 2% مع كل ترجمة (Alt+1 و Alt+3) لما الكيبورد يكون عربي.",
+    ]),
     ("1.0.28", [
         "🌍 ترجمة رسايل الناس لعربي (Alt+2 و Alt+3) بقت شغالة مع أي لغة: إسباني، تركي، روسي... "
         "البرنامج بيعرف اللغة لوحده.",
