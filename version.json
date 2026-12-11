@@ -1,5 +1,5 @@
 {
-  "version": "1.0.35",
-  "url": "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/setup/YallaTeam_Setup_v1.0.35.exe",
-  "notes": "لون لكل بروفايل، وصندوق صغير يعرض أكتر من بروفايل، وعلامة «جديد» بدل نافذة الشرح"
+  "version": "1.0.36",
+  "url": "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/setup/YallaTeam_Setup_v1.0.36.exe",
+  "notes": "إصلاح ترجمة Gemini (كانت بتقول مكتبة ناقصة)، ورسالة الخطأ بقت بتقول السبب الحقيقي"
 }
