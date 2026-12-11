@@ -1,5 +1,5 @@
 {
-  "version": "1.0.36",
-  "url": "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/setup/YallaTeam_Setup_v1.0.36.exe",
-  "notes": "إصلاح ترجمة Gemini (كانت بتقول مكتبة ناقصة)، ورسالة الخطأ بقت بتقول السبب الحقيقي"
+  "version": "1.0.37",
+  "url": "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/setup/YallaTeam_Setup_v1.0.37.exe",
+  "notes": "ترجمة Gemini اتصلحت"
 }
