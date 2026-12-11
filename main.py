@@ -147,11 +147,41 @@ except Exception as _ts_error:          # no internet / broken install: open any
 # 'anthropic' is OPTIONAL: only needed if the user chooses the "claude"
 # engine from Settings. We don't hard-fail the whole program if it's
 # missing, since the free 'translators' engines still work without it.
+# 1.0.36: the REAL reason an optional engine could not load is kept (it used to be thrown away,
+# so the user only saw "library not installed" even when it was there - e.g. a part PyInstaller missed).
+_ENGINE_IMPORT_ERRORS = {}
+
+
+def _import_error_text(exc: BaseException) -> str:
+    """'ModuleNotFoundError: No module named x  (at google/genai/_api_client.py:96)'"""
+    text = f"{type(exc).__name__}: {exc}"
+    try:
+        import traceback as _tb
+        frames = _tb.extract_tb(exc.__traceback__)
+        if frames:
+            last = frames[-1]
+            parts = str(last.filename).replace("\\", "/").split("/")
+            text += f"  (at {'/'.join(parts[-3:])}:{last.lineno})"
+    except Exception:
+        pass
+    return text[:500]
+
+
+class EngineLoadError(RuntimeError):
+    """An optional engine's library could not be loaded inside the program."""
+
+
+def _engine_unavailable(engine: str, package: str):
+    real = _ENGINE_IMPORT_ERRORS.get(engine) or "unknown reason"
+    raise EngineLoadError(f"The '{package}' library could not be loaded ({engine}): {real}")
+
+
 try:
     from anthropic import Anthropic
     _ANTHROPIC_AVAILABLE = True
-except ImportError:
+except Exception as _imp_error:            # not only ImportError: a broken part must not stop the program
     _ANTHROPIC_AVAILABLE = False
+    _ENGINE_IMPORT_ERRORS["claude"] = _import_error_text(_imp_error)
 
 # 'google-genai' is also OPTIONAL: only needed if the user chooses the
 # "gemini" engine from Settings. We don't hard-fail the whole program
@@ -167,9 +197,10 @@ try:
     except Exception:
         genai_types = None
     _GEMINI_AVAILABLE = True
-except ImportError:
+except Exception as _imp_error:
     genai_types = None
     _GEMINI_AVAILABLE = False
+    _ENGINE_IMPORT_ERRORS["gemini"] = _import_error_text(_imp_error)
 
 # 'deepl' is also OPTIONAL: only needed if the user chooses the
 # "deepl" engine from Settings. We don't hard-fail the whole program
@@ -179,8 +210,9 @@ except ImportError:
 try:
     import deepl
     _DEEPL_AVAILABLE = True
-except ImportError:
+except Exception as _imp_error:
     _DEEPL_AVAILABLE = False
+    _ENGINE_IMPORT_ERRORS["deepl"] = _import_error_text(_imp_error)
 
 
 # ---------------------------------------------------------------------
@@ -222,7 +254,7 @@ COUNTER_APP_USER_MODEL_ID = "YallaTeamEG.WorkCounter"   # must match the install
 #   {"version": "1.0.1", "url": "https://github.com/.../YallaTeam_Setup.exe",
 #    "notes": "optional: what is new"}
 # ---------------------------------------------------------------------
-APP_VERSION = "1.0.35"
+APP_VERSION = "1.0.36"
 UPDATE_INFO_URL = "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 10
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60
@@ -1869,6 +1901,13 @@ def _diagnose(exc: Exception):
     def has(*needles):
         return any(n in text for n in needles)
 
+    if isinstance(exc, EngineLoadError):        # 1.0.36: show the real reason, not "pip install"
+        return (f"The selected engine could not start inside the program "
+                f"(المحرك مش راضي يشتغل).\nReal reason: {str(exc)[:400]}",
+                "Pick another engine for now (Engine list), and send this message to the developer "
+                "so it can be fixed in the next update.",
+                ACTION_NONE)
+
     if isinstance(exc, TimeoutError) or has("timeout", "timed out"):
         return ("The translation engine did not answer in time "
                 "(انتهت مهلة انتظار محرك الترجمة).",
@@ -1900,9 +1939,11 @@ def _diagnose(exc: Exception):
                 ACTION_RETRY)
 
     if isinstance(exc, (ImportError, ModuleNotFoundError)) or has("not installed", "no module named"):
-        return ("A library needed by the selected engine is not installed "
-                "(مكتبة ناقصة).",
-                "Close the program and run:  pip install -r requirements.txt",
+        return (f"A library needed by the selected engine is missing (مكتبة ناقصة).\n"
+                f"Real reason: {type(exc).__name__}: {str(exc)[:300]}",
+                ("Pick another engine for now and send this message to the developer."
+                 if getattr(sys, "frozen", False) else
+                 "Close the program and run:  pip install -r requirements.txt"),
                 ACTION_NONE)
 
     if has("connection", "getaddrinfo", "max retries", "network", "ssl",
@@ -3100,7 +3141,7 @@ def _translate_via_claude(sentence: str, from_lang: str = "ar", to_lang: str = "
     errors.
     """
     if not _ANTHROPIC_AVAILABLE:
-        raise RuntimeError("The 'anthropic' library is not installed. Run: pip install anthropic")
+        _engine_unavailable("claude", "anthropic")
     if not _claude_api_key:
         raise RuntimeError("No Claude API key is set. Open Settings and paste your key first.")
 
@@ -3130,7 +3171,7 @@ def _translate_via_gemini(sentence: str, from_lang: str = "ar", to_lang: str = "
     failure - the caller (_run_translation) handles errors.
     """
     if not _GEMINI_AVAILABLE:
-        raise RuntimeError("The 'google-genai' library is not installed. Run: pip install google-genai")
+        _engine_unavailable("gemini", "google-genai")
     if not _gemini_api_key:
         raise RuntimeError("No Gemini API key is set. Open Settings and paste your key first.")
 
@@ -3179,7 +3220,7 @@ def _translate_via_deepl(sentence: str, from_lang: str = "ar", to_lang: str = "e
     failure - the caller (_run_translation) handles errors.
     """
     if not _DEEPL_AVAILABLE:
-        raise RuntimeError("The 'deepl' library is not installed. Run: pip install deepl")
+        _engine_unavailable("deepl", "deepl")
     if not _deepl_api_key:
         raise RuntimeError("No DeepL API key is set. Open Settings and paste your key first.")
 
@@ -9020,6 +9061,10 @@ def _ensure_counter_shortcut():
 # Keep the newest version first. Plain Egyptian Arabic for the players.
 # =========================================================================
 WHATS_NEW = [
+    ("1.0.36", [
+        "🛠️ إصلاح ترجمة Gemini: كانت بتطلع «مكتبة ناقصة» عند الكل. المكتبة بقت متضمنة كاملة في البرنامج.",
+        "🔎 لو أي محرك ترجمة مش قادر يشتغل، رسالة الخطأ بقت بتقول السبب الحقيقي بدل «pip install».",
+    ]),
     ("1.0.35", [
         "🎨 كل بروفايل ليه لون: دوس على المربع الملون جنب اسم البروفايل واختار لون. اللون بيظهر في الصندوق الصغير كمان.",
         "⚙ زرار «الصندوق الصغير» (جنب تصغير) فيه قايمة البروفايلات: علّم على اللي عايز يظهر في الصندوق. كل بروفايل ليه صف فيه الاسم والوقت والعدد، ودوسة على الصف تختاره. (كليك يمين على الصندوق بيفتح نفس القايمة.)",
