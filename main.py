@@ -190,6 +190,16 @@ except Exception as _imp_error:            # not only ImportError: a broken part
 # NOTE: the older 'google-generativeai' package is deprecated by Google
 # and no longer receiving updates - this uses the new unified SDK
 # ('pip install google-genai'), imported as 'from google import genai'.
+# 1.0.37: 'tenacity' (used by google-genai) does "import tornado" and, if that works, "from tornado import
+# gen". Inside the built program an EMPTY 'tornado' folder can exist, so the first import works and the
+# second fails -> Gemini never loaded. If the real tornado is not there, mark it missing so tenacity skips it.
+try:
+    import tornado.gen  # noqa: F401
+except Exception:
+    for _name in [m for m in sys.modules if m == "tornado" or m.startswith("tornado.")]:
+        sys.modules.pop(_name, None)
+    sys.modules["tornado"] = None      # "import tornado" now raises ImportError, which tenacity expects
+
 try:
     from google import genai
     try:
@@ -254,7 +264,7 @@ COUNTER_APP_USER_MODEL_ID = "YallaTeamEG.WorkCounter"   # must match the install
 #   {"version": "1.0.1", "url": "https://github.com/.../YallaTeam_Setup.exe",
 #    "notes": "optional: what is new"}
 # ---------------------------------------------------------------------
-APP_VERSION = "1.0.36"
+APP_VERSION = "1.0.37"
 UPDATE_INFO_URL = "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 10
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60
@@ -9061,6 +9071,9 @@ def _ensure_counter_shortcut():
 # Keep the newest version first. Plain Egyptian Arabic for the players.
 # =========================================================================
 WHATS_NEW = [
+    ("1.0.37", [
+        "🛠️ ترجمة Gemini اتصلحت: كانت بتقف بسبب فولدر فاضي جوه البرنامج بيلخبط مكتبة مساعدة.",
+    ]),
     ("1.0.36", [
         "🛠️ إصلاح ترجمة Gemini: كانت بتطلع «مكتبة ناقصة» عند الكل. المكتبة بقت متضمنة كاملة في البرنامج.",
         "🔎 لو أي محرك ترجمة مش قادر يشتغل، رسالة الخطأ بقت بتقول السبب الحقيقي بدل «pip install».",
