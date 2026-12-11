@@ -1,5 +1,5 @@
 {
-  "version": "1.0.33",
-  "url": "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/setup/YallaTeam_Setup_v1.0.33.exe",
-  "notes": "زرار اختيار نافذة المحاكي، ومفتاح منع إرسال العربي ظاهر، وإصلاح مسح المنشن في الترجمة"
+  "version": "1.0.34",
+  "url": "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/setup/YallaTeam_Setup_v1.0.34.exe",
+  "notes": "بروفايلات في عدّاد يلا نشتغل: لكل سيرفر عدد ومؤقت وإعدادات ونافذة محاكي لوحدها، وتنبيه لو النافذة مش مربوطة"
 }
