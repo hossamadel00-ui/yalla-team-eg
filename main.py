@@ -222,7 +222,7 @@ COUNTER_APP_USER_MODEL_ID = "YallaTeamEG.WorkCounter"   # must match the install
 #   {"version": "1.0.1", "url": "https://github.com/.../YallaTeam_Setup.exe",
 #    "notes": "optional: what is new"}
 # ---------------------------------------------------------------------
-APP_VERSION = "1.0.29"
+APP_VERSION = "1.0.33"
 UPDATE_INFO_URL = "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 10
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60
@@ -993,6 +993,14 @@ GUARD_APP_PRESETS = [
     ("Chrome", "chrome.exe"), ("Edge", "msedge.exe"), ("Firefox", "firefox.exe"),
 ]
 DEFAULT_GUARD_APPS = ["hd-player.exe", "dnplayer.exe", "nox.exe", "memu.exe", "mumuplayer.exe"]
+# 1.0.30: programs that are Android emulators (erase with slow Backspaces only).
+EMULATOR_EXES = {"hd-player.exe", "dnplayer.exe", "nox.exe", "memu.exe", "memuplay.exe",
+                 "memuconsole.exe", "mumuplayer.exe", "mumunxmain.exe", "mumuvmmheadless.exe"}
+EMULATOR_BACKSPACE_DELAY = 0.05
+# 1.0.32: was 3. Those extra Backspaces ate into text that was NOT typed on the keyboard,
+# e.g. an @mention inserted by tapping a name in the game chat, so the mention vanished.
+# Now it erases exactly what was typed (slowly, so the emulator does not drop any).
+EMULATOR_EXTRA_BACKSPACES = 0
 _guard_enabled = bool(_saved_config.get("guard_block_arabic", True))
 _guard_clear_field = bool(_saved_config.get("guard_clear_field", False))
 _raw_guard_apps = _saved_config.get("guard_apps", DEFAULT_GUARD_APPS)
@@ -1040,7 +1048,7 @@ def _effective_speed_profile(app_name: str) -> str:
     return profile if profile in TYPING_SPEED_PRESETS else _typing_speed_profile
 
 
-def _get_foreground_process_name() -> str:
+def _get_foreground_process_exe() -> str:
     """Lowercase exe name of the foreground window's program ('' if unknown)."""
     if not _IS_WINDOWS:
         return ""
@@ -1065,6 +1073,129 @@ def _get_foreground_process_name() -> str:
     except Exception:
         pass
     return ""
+
+
+# 1.0.30: newer emulator builds (e.g. "BlueStacks Desktop" on Android 16) run under
+# an exe name we do not know. If the foreground window's TITLE STARTS with an
+# emulator's name, we treat it as that emulator, so its speed rule, the Enter
+# guard and the slow-Backspace erase all apply. (Starts-with, so a browser tab
+# that merely mentions BlueStacks is not mistaken for the emulator.)
+EMULATOR_TITLE_ALIASES = (
+    ("bluestacks", "hd-player.exe"), ("msi app player", "hd-player.exe"),
+    ("ldplayer", "dnplayer.exe"), ("mumu", "mumuplayer.exe"),
+    ("memu", "memu.exe"), ("nox", "nox.exe"),
+)
+
+
+def _get_foreground_process_name() -> str:
+    """Exe name of the foreground program; known emulators are recognised by window title too."""
+    name = _get_foreground_process_exe()
+    if name in EMULATOR_EXES or name in WORK_NOT_EMULATOR_EXES or not _IS_WINDOWS:
+        return name
+    try:
+        hwnd = _user32.GetForegroundWindow()
+        if hwnd:
+            buf = ctypes.create_unicode_buffer(256)
+            _user32.GetWindowTextW(hwnd, buf, 256)
+            title = buf.value.strip().lower()
+            for prefix, alias in EMULATOR_TITLE_ALIASES:
+                if title.startswith(prefix):
+                    return alias
+    except Exception:
+        pass
+    return name
+
+
+# ---- 1.0.31: emulator detection (automatic + "my emulators" picked with the mouse) ----
+# Folder names that mean "this program lives in an emulator's folder".
+EMULATOR_PATH_HINTS = ("bluestacks", "ldplayer", "memu", "mumu", "nox", "msi app player", "gameloop")
+
+
+def _load_my_emulators() -> list:
+    result = []
+    for entry in (_saved_config.get("my_emulators") or []):
+        if isinstance(entry, dict) and str(entry.get("exe", "")).strip():
+            result.append({
+                "name": str(entry.get("name") or entry.get("exe")),
+                "exe": str(entry["exe"]).strip().lower(),
+                "cls": str(entry.get("cls", "")).strip().lower(),
+                "title": str(entry.get("title", "")),
+            })
+    return result
+
+
+_my_emulators = _load_my_emulators()
+_emu_cache = {"hwnd": None, "t": 0.0, "res": (False, "", {})}
+
+
+def _window_identity(hwnd) -> dict:
+    """What we can read about a window: exe, full path, title, class and process id."""
+    info = {"exe": "", "path": "", "title": "", "cls": "", "pid": 0}
+    if not (_IS_WINDOWS and hwnd):
+        return info
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        _user32.GetWindowTextW(hwnd, buf, 512)
+        info["title"] = buf.value.strip()
+        _user32.GetClassNameW(hwnd, buf, 512)
+        info["cls"] = buf.value.strip()
+        pid = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        info["pid"] = int(pid.value)
+        if pid.value:
+            handle = _kernel32.OpenProcess(0x1000, False, pid.value)  # QUERY_LIMITED_INFORMATION
+            if handle:
+                try:
+                    pbuf = ctypes.create_unicode_buffer(1024)
+                    size = wintypes.DWORD(len(pbuf))
+                    if _kernel32.QueryFullProcessImageNameW(handle, 0, pbuf, ctypes.byref(size)):
+                        info["path"] = pbuf.value
+                        info["exe"] = os.path.basename(pbuf.value).lower()
+                finally:
+                    _kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    return info
+
+
+def _classify_emulator_window(hwnd=None):
+    """(is_emulator, why, identity) for a window (default: the foreground one). Cached ~1.5 s."""
+    if not _IS_WINDOWS:
+        return (False, "", {})
+    try:
+        if hwnd is None:
+            hwnd = _user32.GetForegroundWindow()
+        now = time.time()
+        if _emu_cache["hwnd"] == hwnd and now - _emu_cache["t"] < 1.5:
+            return _emu_cache["res"]
+        ident = _window_identity(hwnd)
+        exe, cls = ident["exe"], ident["cls"].lower()
+        title = ident["title"].lower()
+        res = (False, "", ident)
+        if exe and exe not in WORK_NOT_EMULATOR_EXES:
+            mine = next((e for e in _my_emulators
+                         if e["exe"] == exe and (not e["cls"] or e["cls"] == cls)), None)
+            folders = [seg.lower() for seg in re.split(r"[\\/]+", os.path.dirname(ident["path"])) if seg]
+            if mine:
+                res = (True, "من قايمة محاكياتي: " + mine["name"], ident)
+            elif exe in EMULATOR_EXES or exe in WORK_KNOWN_EMULATOR_EXES:
+                res = (True, "تلقائي - اسم البرنامج", ident)
+            elif any(seg.startswith(h) for seg in folders for h in EMULATOR_PATH_HINTS):
+                res = (True, "تلقائي - مكان البرنامج", ident)
+            elif any(title.startswith(prefix) for prefix, _alias in EMULATOR_TITLE_ALIASES):
+                res = (True, "تلقائي - عنوان النافذة", ident)
+        _emu_cache.update({"hwnd": hwnd, "t": now, "res": res})
+        return res
+    except Exception:
+        return (False, "", {})
+
+
+def _foreground_is_emulator() -> bool:
+    return bool(_classify_emulator_window()[0])
+
+
+def _forget_emulator_cache():
+    _emu_cache.update({"hwnd": None, "t": 0.0})
 
 
 def _paste_text_via_clipboard(text: str) -> bool:
@@ -2507,7 +2638,7 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
     direction = f"ar-{_target_language}"
     _remember_job("typed", arabic_sentence, direction)
     safe_print(f"[INFO] Captured sentence ({len(arabic_sentence)} chars): {arabic_sentence!r}")
-    _append_log_to_file("INFO", "Captured sentence", f"{len(arabic_sentence)} chars", "")
+    _append_log_to_file("INFO", "Captured sentence", f"{len(arabic_sentence)} chars, app={app_name or '?'}", "")
     _working_show()
     try:
         translated_text, fallback_info = _translate_with_fallback(arabic_sentence, direction)
@@ -2530,12 +2661,26 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
     _working_set_text("جاري الكتابة")  # translation is ready - now erasing/typing
 
     # Typing speed can differ per program (e.g. 'safe' in BlueStacks).
+    app_lower = (app_name or "").lower()
+    is_emulator = _foreground_is_emulator() or app_lower in EMULATOR_EXES
     speed_profile = _effective_speed_profile(app_name)
+    if is_emulator and app_lower not in _app_speed_rules:
+        speed_profile = "safe"          # emulators always get the slow, reliable typing
     key_delay = TYPING_SPEED_PRESETS[speed_profile]
     if DEBUG_MODE:
         safe_print(f"[DEBUG] target app={app_name!r} speed={speed_profile} delay={key_delay}")
 
-    if _guard_clear_field and (app_name or "").lower() in _guard_apps:
+    # 1.0.30: Android emulators (MEmu, BlueStacks...) ignore a synthetic Ctrl+A
+    # and drop fast Backspaces, which left Arabic letters behind. For them we
+    # always erase with plain Backspaces: slower, plus a few extra ones (the
+    # chat box is empty at that point, so extra Backspaces change nothing).
+    if is_emulator or speed_profile == "safe":
+        emu_delay = max(key_delay, EMULATOR_BACKSPACE_DELAY)
+        for _ in range(len(arabic_sentence) + EMULATOR_EXTRA_BACKSPACES):
+            keyboard.send(_KEYS_BACKSPACE)
+            time.sleep(emu_delay)
+        time.sleep(0.1)
+    elif _guard_clear_field and app_lower in _guard_apps:
         # Option: select the whole input box and delete it (never leaves a letter behind).
         keyboard.send(_KEYS_CTRL_A)
         time.sleep(max(key_delay, 0.06))
@@ -3686,6 +3831,92 @@ def _make_scrollable_tab(notebook, window, text: str):
     return inner
 
 
+def _add_picked_emulator(ident, parent) -> bool:
+    """Ask for a name, then save the picked window in "my emulators". True if it was saved."""
+    from tkinter import simpledialog
+    default_name = ident.get("title") or ident.get("exe") or "Emulator"
+    name = simpledialog.askstring("اسم المحاكي", "اكتب اسم للمحاكي ده:",
+                                  initialvalue=default_name[:40], parent=parent)
+    if name is None:
+        return False
+    name = name.strip() or default_name[:40]
+    exe, cls = ident["exe"].lower(), ident.get("cls", "").lower()
+    _my_emulators[:] = [e for e in _my_emulators if not (e["exe"] == exe and e["cls"] == cls)]
+    _my_emulators.append({"name": name, "exe": exe, "cls": cls, "title": ident.get("title", "")})
+    _save_config(my_emulators=_my_emulators)
+    _forget_emulator_cache()
+    messagebox.showinfo("محاكياتي", f"اتضاف: {name}\n({exe})", parent=parent)
+    return True
+
+
+def _pick_emulator_from_main():
+    """Main-window button: click a window with the mouse and save it as an emulator."""
+    _pick_window_with_mouse(_root, lambda ident: _add_picked_emulator(ident, _root))
+
+
+def _pick_window_with_mouse(parent, on_pick):
+    """
+    1.0.31: wait for ONE left click anywhere on screen, then call on_pick(identity)
+    with the exe / title / class of the window that was clicked. Esc cancels.
+    Tk main thread only.
+    """
+    if not _IS_WINDOWS:
+        return
+    try:
+        parent.iconify()                      # get the settings window out of the way
+    except Exception:
+        pass
+    hint = tk.Toplevel(_root)
+    hint.overrideredirect(True)
+    hint.attributes("-topmost", True)
+    tk.Label(hint, text="دوس بالماوس على نافذة المحاكي  (Esc للإلغاء)",
+             font=("Segoe UI", 13, "bold"), fg="white", bg="#0f5d8c", padx=20, pady=10).pack()
+    hint.update_idletasks()
+    hint.geometry(f"+{(hint.winfo_screenwidth() - hint.winfo_width()) // 2}+8")
+    state = {"armed": False}
+
+    def finish(ident=None):
+        try:
+            hint.destroy()
+        except Exception:
+            pass
+        try:
+            parent.deiconify()
+            parent.lift()
+        except Exception:
+            pass
+        if ident is not None:
+            on_pick(ident)
+
+    def tick():
+        try:
+            down = bool(_user32.GetAsyncKeyState(0x01) & 0x8000)
+            if not state["armed"]:
+                state["armed"] = not down      # first wait for the click on the button to be released
+            elif _user32.GetAsyncKeyState(0x1B) & 0x8000:
+                finish()
+                return
+            elif down:
+                pt = wintypes.POINT()
+                _user32.GetCursorPos(ctypes.byref(pt))
+                _user32.WindowFromPoint.restype = wintypes.HWND
+                _user32.WindowFromPoint.argtypes = [wintypes.POINT]
+                _user32.GetAncestor.restype = wintypes.HWND
+                _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+                top = _user32.GetAncestor(_user32.WindowFromPoint(pt), 2)   # GA_ROOT
+                ident = _window_identity(top)
+                if ident.get("pid") and ident["pid"] != os.getpid() and ident.get("exe"):
+                    finish(ident)
+                    return
+        except Exception as e:
+            safe_print(f"[WARNING] Window picker failed: {e}")
+            finish()
+            return
+        hint.after(30, tick)
+
+    hint.after(30, tick)
+
+
 def _open_settings_window():
     """
     Build and show the settings window. MUST run on the Tk main thread
@@ -3766,6 +3997,45 @@ def _open_settings_window():
         anchor="w", padx=30, pady=(8, 0))
     guard_extra_var = tk.StringVar(value=", ".join(sorted(_guard_apps - preset_names)))
     tk.Entry(game_tab, textvariable=guard_extra_var, font=("Consolas", 9)).pack(fill="x", padx=30)
+
+    # ---- 1.0.31: "My emulators" - for an emulator the program does not recognise by itself ----
+    tk.Label(game_tab, text="محاكياتي  (لو البرنامج مش شايف المحاكي لوحده)",
+             font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=30, pady=(14, 0))
+    tk.Label(game_tab, text="دوس على الزرار، وبعدين دوس بالماوس على نافذة المحاكي. تقدر تضيف أكتر من محاكي.",
+             font=("Segoe UI", 8), fg="gray", wraplength=380, justify="left").pack(anchor="w", padx=30)
+    emu_listbox = tk.Listbox(game_tab, height=4, font=("Segoe UI", 9), exportselection=False)
+    emu_listbox.pack(fill="x", padx=30, pady=(4, 0))
+
+    def refresh_emu_list():
+        emu_listbox.delete(0, "end")
+        for entry in _my_emulators:
+            emu_listbox.insert("end", f"{entry['name']}   ({entry['exe']})")
+
+    def save_my_emulators():
+        _save_config(my_emulators=_my_emulators)
+        _forget_emulator_cache()
+        refresh_emu_list()
+
+    def on_emulator_picked(ident):
+        _add_picked_emulator(ident, win)
+        refresh_emu_list()
+
+    def remove_selected_emulator():
+        picked = emu_listbox.curselection()
+        if picked and picked[0] < len(_my_emulators):
+            del _my_emulators[picked[0]]
+            save_my_emulators()
+
+    emu_buttons = tk.Frame(game_tab)
+    emu_buttons.pack(fill="x", padx=30, pady=(4, 8))
+    pick_button = tk.Button(emu_buttons, text="＋  اختار نافذة المحاكي بالماوس",
+                            command=lambda: _pick_window_with_mouse(win, on_emulator_picked))
+    _style_button(pick_button, "primary", font=("Segoe UI", 9, "bold"))
+    pick_button.pack(side="left", ipady=3, ipadx=6)
+    remove_button = tk.Button(emu_buttons, text="مسح المحدد", command=remove_selected_emulator)
+    _style_button(remove_button, "neutral", font=("Segoe UI", 9))
+    remove_button.pack(side="left", padx=8, ipady=3, ipadx=6)
+    refresh_emu_list()
 
     # ======================= GENERAL TAB =======================
     # ---- Enabled checkbox ----
@@ -5022,6 +5292,58 @@ def _on_quick_control_changed(name: str):
         _apply_speed_choice(value)
 
 
+_guard_button = None
+_target_info_var = None
+_last_target_text = [""]
+
+
+def _refresh_guard_button():
+    """Text + color of the main-window switch that blocks untranslated Arabic."""
+    if _guard_button is None:
+        return
+    _guard_button.config(text="🛡  منع إرسال العربي:  شغّال ✔" if _guard_enabled
+                         else "🛡  منع إرسال العربي:  مقفول ✖")
+    _guard_button._theme_role = "start" if _guard_enabled else "stop"
+    _paint_button(_guard_button)
+
+
+def _toggle_guard(icon=None, item=None):
+    """Switch the 'block untranslated Arabic' guard on/off (main window button or tray menu)."""
+    global _guard_enabled
+    _guard_enabled = not _guard_enabled
+    _save_config(guard_block_arabic=_guard_enabled)
+    if _guard_enabled:
+        _guard_start()          # the hooks only exist if they were started once
+    state = "شغّال" if _guard_enabled else "مقفول"
+    safe_print(f"[INFO] Arabic-send guard {state}.")
+    _log_event("INFO", "منع إرسال العربي", state, "")
+    _refresh_ui()
+
+
+def _tray_is_guard(item):
+    return _guard_enabled
+
+
+def _poll_target_window(root):
+    """Once a second, show whether the last program you worked in is recognised as an emulator."""
+    try:
+        if _IS_WINDOWS and _window_visible and _target_info_var is not None:
+            is_emu, why, ident = _classify_emulator_window()
+            if ident.get("pid") and ident["pid"] != os.getpid():
+                title = (ident.get("title") or "")[:32]
+                if is_emu:
+                    _last_target_text[0] = f"آخر نافذة: {title} ({ident['exe']})  ✔ محاكي - {why}"
+                else:
+                    _last_target_text[0] = f"آخر نافذة: {title} ({ident['exe']})  ✖ مش محاكي"
+            _target_info_var.set(_last_target_text[0])
+    except Exception:
+        pass
+    try:
+        root.after(1000, lambda: _poll_target_window(root))
+    except Exception:
+        pass
+
+
 def _refresh_main_window():
     """Re-read the live settings into the window. Tk main thread only."""
     if _info_var is not None:
@@ -5035,6 +5357,7 @@ def _refresh_main_window():
                             fg="#7ee2a8" if _enabled else "#ffb4a8")
     if _header_subtitle_label is not None:
         _header_subtitle_label.config(text=_header_subtitle_text())
+    _refresh_guard_button()
     _sync_quick_controls()
 
 
@@ -5319,6 +5642,7 @@ def _build_main_window(root):
     global _favorites_list_frame, _quick_fix_button, _enable_button, _window_visible
     global _header_subtitle_label, _state_label, _theme_button, _dyn_frame, _actions_row
     global _usage_frame, _usage_title_var, _usage_detail_var, _usage_canvas
+    global _guard_button, _target_info_var
 
     root.title(APP_NAME)
     root.geometry("620x600")
@@ -5372,6 +5696,23 @@ def _build_main_window(root):
     _status_var = tk.StringVar(value="Running - no problems so far.")
     tk.Label(root, textvariable=_status_var, font=("Segoe UI", 10, "bold"),
              anchor="w", justify="left", wraplength=580).pack(fill="x", padx=14, pady=(10, 6))
+
+    # ---- 1.0.31: "block untranslated Arabic" switch - always visible, not hidden in Settings ----
+    guard_frame = tk.Frame(root)
+    guard_frame.pack(fill="x", padx=14, pady=(0, 6))
+    _guard_button = tk.Button(guard_frame, text="", command=_toggle_guard)
+    _style_button(_guard_button, "start", font=("Segoe UI", 10, "bold"))
+    _guard_button.pack(side="left", ipady=4, ipadx=10)
+    tk.Label(guard_frame, text="بيمنع إرسال الرسالة وهي لسه عربي، وبيترجمها الأول",
+             font=("Segoe UI", 8), fg="gray").pack(side="left", padx=10)
+    _target_info_var = tk.StringVar(value="")
+    target_frame = tk.Frame(root)
+    target_frame.pack(fill="x", padx=14, pady=(0, 6))
+    emu_pick_button = tk.Button(target_frame, text="＋  اختار نافذة المحاكي", command=_pick_emulator_from_main)
+    _style_button(emu_pick_button, "primary", font=("Segoe UI", 9, "bold"))
+    emu_pick_button.pack(side="right", ipady=3, ipadx=6)
+    tk.Label(target_frame, textvariable=_target_info_var, font=("Segoe UI", 9), fg="gray",
+             anchor="w", justify="left", wraplength=390).pack(side="left", fill="x", expand=True)
 
     # ---- Quick controls: the things you change often, applied instantly ----
     quick = tk.Frame(root)
@@ -5518,6 +5859,7 @@ def _build_main_window(root):
 
     _refresh_main_window()   # fills the dropdowns, the state label and the hotkeys line
     _apply_theme()           # dark / light, as saved last time
+    _poll_target_window(root)
 
 
 # =========================================================================
@@ -7969,6 +8311,20 @@ def _ensure_counter_shortcut():
 # Keep the newest version first. Plain Egyptian Arabic for the players.
 # =========================================================================
 WHATS_NEW = [
+    ("1.0.33", [
+        "➕ زرار «اختار نافذة المحاكي» بقى ظاهر في النافذة الرئيسية. دوس عليه وبعدين دوس بالماوس على نافذة المحاكي.",
+    ]),
+    ("1.0.32", [
+        "🏷️ لما بتعمل منشن (@اسم) في الشات، الترجمة مبقتش بتمسح المنشن. بتترجم الكلام اللي كتبته بس.",
+    ]),
+    ("1.0.31", [
+        "🔎 البرنامج بقى يتعرف على المحاكي لوحده (حتى BlueStacks الجديد)، ولو مش شايفه: Settings ← Game ← محاكياتي ← دوس على الزرار وبعدين دوس على نافذة المحاكي.",
+        "🛡 زرار «منع إرسال العربي» بقى ظاهر في النافذة الرئيسية وفي قايمة التراي، ومكتوب جنبه شغّال ولا مقفول.",
+        "👁️ في النافذة الرئيسية سطر بيقولك آخر نافذة اشتغلت فيها اتعرفت كمحاكي ولا لأ.",
+    ]),
+    ("1.0.30", [
+        "🧹 في المحاكيات (MEmu وBlueStacks...) بقى بيمسح الجملة العربي كلها قبل ما يكتب الترجمة، من غير ما يسيب أي حرف.",
+    ]),
     ("1.0.29", [
         "🔊 اتصلّحت مشكلة الصوت اللي كان بيوطى 2% مع كل ترجمة (Alt+1 و Alt+3) لما الكيبورد يكون عربي.",
     ]),
@@ -8268,7 +8624,12 @@ def _guard_pending_arabic() -> bool:
 
 
 def _guard_app_in_front() -> bool:
-    return _get_foreground_process_name() in _guard_apps
+    if _get_foreground_process_name() in _guard_apps:
+        return True
+    try:
+        return _foreground_is_emulator()      # 1.0.31: any detected emulator is guarded too
+    except Exception:
+        return False
 
 
 def _guard_touch_signal():
@@ -8421,6 +8782,7 @@ def _build_tray_icon():
         pystray.MenuItem("Restart program", _tray_restart),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Enabled", _tray_toggle_enabled, checked=_tray_is_enabled),
+        pystray.MenuItem("Block Arabic sending - منع إرسال العربي", _toggle_guard, checked=_tray_is_guard),
         pystray.MenuItem("Engine", pystray.Menu(_tray_engine_items)),
         pystray.MenuItem("Tone", pystray.Menu(_tray_tone_items)),
         pystray.MenuItem("Dark mode", _tray_toggle_theme, checked=_tray_is_dark),
