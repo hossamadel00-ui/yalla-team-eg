@@ -222,7 +222,7 @@ COUNTER_APP_USER_MODEL_ID = "YallaTeamEG.WorkCounter"   # must match the install
 #   {"version": "1.0.1", "url": "https://github.com/.../YallaTeam_Setup.exe",
 #    "notes": "optional: what is new"}
 # ---------------------------------------------------------------------
-APP_VERSION = "1.0.34"
+APP_VERSION = "1.0.35"
 UPDATE_INFO_URL = "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 10
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60
@@ -493,6 +493,81 @@ def _save_config(**updates):
 
 
 _saved_config = _load_config()  # Read once at import time
+
+
+# ---- 1.0.35: a small red "جديد" tag on things added in a newer version (no pop-up window) ----
+# The tag stays until the person clicks that control once. A brand-new install shows no tags.
+NEW_FEATURES = {            # feature id -> the version that added it
+    "emu_pick_main": "1.0.33",
+    "profiles": "1.0.34",
+    "link_window": "1.0.34",
+    "mini_pick": "1.0.35",
+    "profile_color": "1.0.35",
+}
+
+
+def _features_init():
+    """Once: remember the version the person already knew; only features added AFTER it get a tag."""
+    try:
+        if "features_base" in _saved_config:
+            return
+        if not _saved_config:
+            base = APP_VERSION                                   # fresh install: nothing is new
+        else:
+            base = str(_saved_config.get("last_seen_version", "") or "") or "1.0.29"
+        _save_config(features_base=base)
+    except Exception:
+        pass
+
+
+_features_init()
+
+
+def _feature_is_new(feature_id: str) -> bool:
+    try:
+        since = NEW_FEATURES.get(feature_id)
+        cfg = _load_config()
+        base = cfg.get("features_base")
+        if not since or not base or feature_id in (cfg.get("seen_features") or []):
+            return False
+        return _version_tuple(since) > _version_tuple(base)
+    except Exception:
+        return False
+
+
+def _feature_seen(feature_id: str):
+    try:
+        seen = list(_load_config().get("seen_features") or [])
+        if feature_id not in seen:
+            seen.append(feature_id)
+            _save_config(seen_features=seen)
+    except Exception:
+        pass
+
+
+def _new_tag(parent, feature_id: str, watch=(), **pack_options):
+    """A small red 'جديد' label that vanishes (for good) the first time one of `watch` is clicked."""
+    if not _feature_is_new(feature_id):
+        return None
+    tag = tk.Label(parent, text="جديد", font=("Segoe UI", 7, "bold"), fg="white", bg="#e53935",
+                   padx=4, pady=0)
+    _theme_skip.add(str(tag))
+    tag.pack(**pack_options)
+
+    def dismiss(event=None):
+        _feature_seen(feature_id)
+        try:
+            tag.destroy()
+        except tk.TclError:
+            pass
+
+    tag.bind("<Button-1>", dismiss)
+    for widget in watch:
+        try:
+            widget.bind("<Button-1>", dismiss, add="+")
+        except tk.TclError:
+            pass
+    return tag
 _favorites = _load_favorites()  # Read once at import time ([{"id", "text", "stamp"}, ...])
 _favorites_next_id = (max((f.get("id", 0) for f in _favorites), default=0) + 1)
 
@@ -5712,6 +5787,7 @@ def _build_main_window(root):
     emu_pick_button = tk.Button(target_frame, text="＋  اختار نافذة المحاكي", command=_pick_emulator_from_main)
     _style_button(emu_pick_button, "primary", font=("Segoe UI", 9, "bold"))
     emu_pick_button.pack(side="right", ipady=3, ipadx=6)
+    _new_tag(target_frame, "emu_pick_main", [emu_pick_button], side="right", padx=(0, 6))
     tk.Label(target_frame, textvariable=_target_info_var, font=("Segoe UI", 9), fg="gray",
              anchor="w", justify="left", wraplength=390).pack(side="left", fill="x", expand=True)
 
@@ -6202,10 +6278,30 @@ _work_alert_profile = None
 _work_ignored_hwnds = set()     # windows the user chose to ignore ("تجاهل")
 
 
-def _work_new_profile(name: str, minutes: int, threshold: int, window=None, state=None) -> dict:
+WORK_PROFILE_COLORS = ["#4da3ff", "#ff7a59", "#b57bff", "#ffd166", "#2ec4b6",
+                       "#ff5d8f", "#8bd450", "#f78c1f", "#7f8cff", "#26c6da"]
+
+
+def _work_color_ok(value) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"#[0-9a-fA-F]{6}", value))
+
+
+def _work_next_color() -> str:
+    """A colour no other profile uses yet (then start over from the first one)."""
+    used = [q.get("color") for q in _work_profiles]
+    for color in WORK_PROFILE_COLORS:
+        if color not in used:
+            return color
+    return WORK_PROFILE_COLORS[len(_work_profiles) % len(WORK_PROFILE_COLORS)]
+
+
+def _work_new_profile(name: str, minutes: int, threshold: int, window=None, state=None,
+                      color=None, mini=True) -> dict:
     minutes = max(1, int(minutes))
     return {"id": "p" + os.urandom(4).hex(), "name": name, "minutes": minutes,
             "threshold": max(1, int(threshold)), "window": window,
+            "color": color if _work_color_ok(color) else _work_next_color(),
+            "mini": bool(mini),
             "state": state if state is not None else _work_default_state(minutes * 60)}
 
 
@@ -6420,6 +6516,7 @@ def _work_save(force: bool = False):
     with _work_lock:
         snapshot = {"version": 1, "selected": _work_selected_id, "profiles": [
             {"id": q["id"], "name": q["name"], "minutes": q["minutes"], "threshold": q["threshold"],
+             "color": q.get("color"), "mini": bool(q.get("mini", True)),
              "window": dict(q["window"]) if q["window"] else None, "state": dict(q["state"])}
             for q in _work_profiles]}
     _work_dirty = False
@@ -6626,13 +6723,26 @@ def _work_load_state():
             else:
                 link = {"exe": str(link["exe"]).lower(), "cls": str(link.get("cls", "")).lower(),
                         "title": str(link.get("title", ""))}
+            if "mini" in item:
+                in_mini = bool(item.get("mini"))
+            else:                                   # saved by 1.0.34: only the chosen profile was shown
+                in_mini = item.get("id") == data.get("selected")
             profile = _work_new_profile(str(item.get("name") or "بروفايل"), minutes, threshold, link,
-                                        _work_parse_state(item.get("state"), minutes))
+                                        _work_parse_state(item.get("state"), minutes),
+                                        color=item.get("color"), mini=in_mini)
+            if not _work_color_ok(item.get("color")):
+                profile["color"] = None             # given below, so no two profiles start alike
             if isinstance(item.get("id"), str) and item["id"]:
                 profile["id"] = item["id"]
             profiles.append(profile)
     if not profiles:
         profiles = [_work_new_profile("بروفايل 1", _work_cfg["minutes"], _work_cfg["threshold"])]
+    taken = {q["color"] for q in profiles if q["color"]}
+    for q in profiles:
+        if not q["color"]:
+            q["color"] = next((c for c in WORK_PROFILE_COLORS if c not in taken),
+                              WORK_PROFILE_COLORS[len(taken) % len(WORK_PROFILE_COLORS)])
+            taken.add(q["color"])
     with _work_lock:
         _work_profiles[:] = profiles
     chosen = _work_profile_by_id(data.get("selected")) if isinstance(data, dict) else None
@@ -7620,8 +7730,71 @@ def _work_mini_hide(restore: bool = True):
             pass
 
 
+def _work_mini_profiles() -> list:
+    """The profiles shown in the small box: the ticked ones (or, if none is ticked, the chosen one)."""
+    with _work_lock:
+        shown = [q for q in _work_profiles if q.get("mini", True)]
+        if not shown:
+            chosen = _work_selected_profile()
+            shown = [chosen] if chosen else []
+    return shown
+
+
+def _work_set_mini(profile: dict, value: bool):
+    profile["mini"] = bool(value)
+    _work_save(force=True)
+    _work_refresh_mini()
+
+
+def _work_set_mini_all(value: bool):
+    with _work_lock:
+        for q in _work_profiles:
+            q["mini"] = bool(value)
+    _work_save(force=True)
+    _work_refresh_mini()
+
+
+def _work_mini_menu(event=None):
+    """The list of profiles with a tick each: tick = shown in the small box. Opens at the mouse."""
+    try:
+        menu = tk.Menu(_root, tearoff=0)
+        menu._vars = []
+        for q in list(_work_profiles):
+            var = tk.BooleanVar(value=bool(q.get("mini", True)))
+            menu._vars.append(var)
+            menu.add_checkbutton(label=q["name"], variable=var,
+                                 command=lambda q=q, var=var: _work_set_mini(q, var.get()))
+        menu.add_separator()
+        menu.add_command(label="إظهار الكل", command=lambda: _work_set_mini_all(True))
+        menu.add_command(label="إخفاء الكل (يفضل اللي مختار)", command=lambda: _work_set_mini_all(False))
+        if event is not None:
+            x, y = event.x_root, event.y_root
+        else:
+            x, y = _root.winfo_pointerx(), _root.winfo_pointery()
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+    except tk.TclError:
+        pass
+
+
+def _work_mini_select(profile_id: str):
+    """A click on a row of the small box chooses that profile in the big window."""
+    q = _work_profile_by_id(profile_id)
+    if q is None or q is _work_selected_profile():
+        return
+    _work_select_profile(q)
+    _work_save(force=True)
+    try:
+        _work_reload_fields()
+    except (tk.TclError, KeyError):
+        pass
+
+
 def _work_mini_show():
-    """'تصغير': hide the big window; show only the time and the count in a small box that can be dragged anywhere."""
+    """'تصغير': hide the big window; show only the time and the count in a small box that can be dragged anywhere.
+    One row per ticked profile (the tick list: the button next to 'تصغير', or right-click on the box)."""
     global _work_mini_win
     try:
         if _work_mini_win is not None and _work_mini_win.winfo_exists():
@@ -7641,46 +7814,85 @@ def _work_mini_show():
         win.configure(bg=_WORK_MINI_BG)
         frame = tk.Frame(win, bg=_WORK_MINI_BG, highlightthickness=1, highlightbackground="#3a3d43")
         frame.pack(fill="both", expand=True)
-        dot = tk.Label(frame, text="●", font=("Segoe UI", 10), fg="#8a8f98", bg=_WORK_MINI_BG)
-        dot.pack(side="left", padx=(10, 4))
-        pname = tk.Label(frame, text="", font=("Segoe UI", 9, "bold"), fg="#a0a4aa", bg=_WORK_MINI_BG)
-        pname.pack(side="left", padx=(0, 6))
-        timer = tk.Label(frame, text="00:00:00", font=("Consolas", 16, "bold"), fg="#ffffff", bg=_WORK_MINI_BG)
-        timer.pack(side="left")
-        tk.Label(frame, text="│", font=("Segoe UI", 14), fg="#4a4e55", bg=_WORK_MINI_BG).pack(side="left", padx=8)
-        count = tk.Label(frame, text="0", font=("Segoe UI", 16, "bold"), fg="#7ee787", bg=_WORK_MINI_BG)
-        count.pack(side="left")
         restore = tk.Label(frame, text="□", font=("Segoe UI", 12, "bold"), fg="#a0a4aa", bg=_WORK_MINI_BG,
                            cursor="hand2", padx=8)
-        restore.pack(side="left", padx=(6, 4))
+        restore.pack(side="right", padx=(6, 4))
         restore.bind("<Button-1>", lambda e: _work_mini_hide(True))
         restore.bind("<Enter>", lambda e: restore.config(fg="#ffffff"))
         restore.bind("<Leave>", lambda e: restore.config(fg="#a0a4aa"))
-        _work_mini_ui.update({"dot": dot, "timer": timer, "count": count, "name": pname})
+        grid = tk.Frame(frame, bg=_WORK_MINI_BG)
+        grid.pack(side="left", fill="both", expand=True)
+        _work_mini_ui.update({"grid": grid, "rows": {}, "order": None})
 
-        # Drag with the left mouse button from anywhere on the box; double-click = back to the big window.
-        drag = {"dx": 0, "dy": 0}
+        # Drag with the left mouse button from anywhere on the box; a plain click on a row chooses its
+        # profile; double-click = back to the big window; right-click = which profiles to show.
+        drag = {"dx": 0, "dy": 0, "moved": False}
 
         def press(e):
             drag["dx"], drag["dy"] = e.x_root - win.winfo_x(), e.y_root - win.winfo_y()
+            drag["moved"] = False
 
         def motion(e):
             x, y = _work_mini_clamp(e.x_root - drag["dx"], e.y_root - drag["dy"],
                                     win.winfo_width(), win.winfo_height())
+            if abs(x - win.winfo_x()) + abs(y - win.winfo_y()) > 2:
+                drag["moved"] = True
             win.geometry(f"+{x}+{y}")
 
-        def release(e):
+        def release(e, profile_id=None):
             try:
                 win.update_idletasks()      # make sure winfo_x/y report the final position
-                _save_config(work_mini_x=win.winfo_x(), work_mini_y=win.winfo_y())
+                if drag["moved"]:
+                    _save_config(work_mini_x=win.winfo_x(), work_mini_y=win.winfo_y())
+                elif profile_id:
+                    _work_mini_select(profile_id)
             except Exception:
                 pass
 
-        for widget in (frame, dot, pname, timer, count):
+        def bind_drag(widget, profile_id=None):
             widget.bind("<ButtonPress-1>", press)
             widget.bind("<B1-Motion>", motion)
-            widget.bind("<ButtonRelease-1>", release)
+            widget.bind("<ButtonRelease-1>", lambda e, pid=profile_id: release(e, pid))
             widget.bind("<Double-Button-1>", lambda e: _work_mini_hide(True))
+            widget.bind("<Button-3>", _work_mini_menu)
+
+        def rebuild(shown):
+            for child in grid.winfo_children():
+                child.destroy()
+            rows = {}
+            for r, q in enumerate(shown):
+                bar = tk.Frame(grid, width=5, bg=q.get("color") or "#8a8f98")
+                bar.grid(row=r, column=0, sticky="ns", padx=(0, 0))
+                dot = tk.Label(grid, text="●", font=("Segoe UI", 10), fg="#8a8f98", bg=_WORK_MINI_BG)
+                dot.grid(row=r, column=1, padx=(8, 4))
+                pname = tk.Label(grid, text="", font=("Segoe UI", 9, "bold"), fg="#a0a4aa", bg=_WORK_MINI_BG,
+                                 anchor="w")
+                pname.grid(row=r, column=2, padx=(0, 6), sticky="w")
+                timer = tk.Label(grid, text="00:00:00", font=("Consolas", 16, "bold"), fg="#ffffff",
+                                 bg=_WORK_MINI_BG)
+                timer.grid(row=r, column=3)
+                sep = tk.Label(grid, text="│", font=("Segoe UI", 14), fg="#4a4e55", bg=_WORK_MINI_BG)
+                sep.grid(row=r, column=4, padx=8)
+                count = tk.Label(grid, text="0", font=("Segoe UI", 16, "bold"), fg="#7ee787", bg=_WORK_MINI_BG,
+                                 width=3, anchor="w")
+                count.grid(row=r, column=5)
+                for widget in (bar, dot, pname, timer, sep, count):
+                    bind_drag(widget, q["id"])
+                rows[q["id"]] = {"bar": bar, "dot": dot, "name": pname, "timer": timer, "sep": sep,
+                                 "count": count}
+            _work_mini_ui["rows"] = rows
+            _work_mini_ui["order"] = [q["id"] for q in shown]
+            try:
+                win.update_idletasks()
+                x, y = _work_mini_clamp(win.winfo_x(), win.winfo_y(), win.winfo_reqwidth(), win.winfo_reqheight())
+                win.geometry(f"+{x}+{y}")
+            except tk.TclError:
+                pass
+
+        _work_mini_ui["rebuild"] = rebuild
+        for widget in (frame, grid):
+            bind_drag(widget)
+        rebuild(_work_mini_profiles())
 
         win.update_idletasks()
         w, h = win.winfo_reqwidth(), win.winfo_reqheight()
@@ -7701,24 +7913,40 @@ def _work_mini_show():
 
 
 def _work_refresh_mini():
-    """Keep the small box in sync with the timer and the counter. Cheap; called by the tick."""
+    """Keep the small box in sync with the timers and the counters. Cheap; called by the tick."""
     win = _work_mini_win
     try:
-        if win is None or not win.winfo_exists() or not _work_mini_ui:
+        if win is None or not win.winfo_exists() or not _work_mini_ui or "rebuild" not in _work_mini_ui:
             return
-        with _work_lock:
-            status, count = _work["status"], int(_work["count"])
-        timer_text = _work_format_hms(_work_remaining())
-        if _work_mini_ui["timer"].cget("text") != timer_text:
-            _work_mini_ui["timer"].config(text=timer_text)
-        if _work_mini_ui["count"].cget("text") != str(count):
-            _work_mini_ui["count"].config(text=str(count))
-        _work_mini_ui["dot"].config(fg=_WORK_STATUS_DOT.get(status, "#8a8f98"))
-        chosen = _work_selected_profile()
-        name_text = (chosen["name"][:14] if chosen and len(_work_profiles) > 1 else "")
-        if _work_mini_ui["name"].cget("text") != name_text:
-            _work_mini_ui["name"].config(text=name_text)
-        _work_mini_ui["timer"].config(fg="#ff6b61" if status == "finished" else "#ffffff")
+        shown = _work_mini_profiles()
+        if [q["id"] for q in shown] != _work_mini_ui["order"]:
+            _work_mini_ui["rebuild"](shown)
+        several = len(_work_profiles) > 1
+        for q in shown:
+            row = _work_mini_ui["rows"].get(q["id"])
+            if row is None:
+                continue
+            with _work_lock:
+                status, count = q["state"]["status"], int(q["state"]["count"])
+            timer_text = _work_format_hms(_work_remaining(profile=q))
+            if row["timer"].cget("text") != timer_text:
+                row["timer"].config(text=timer_text)
+            if row["count"].cget("text") != str(count):
+                row["count"].config(text=str(count))
+            row["dot"].config(fg=_WORK_STATUS_DOT.get(status, "#8a8f98"))
+            name_text = q["name"][:14] if several else ""
+            if row["name"].cget("text") != name_text:
+                row["name"].config(text=name_text)
+            color = q.get("color") or "#8a8f98"
+            if str(row["bar"].cget("bg")) != color:
+                row["bar"].config(bg=color)
+            if str(row["name"].cget("fg")) != color:
+                row["name"].config(fg=color)
+            row["timer"].config(fg="#ff6b61" if status == "finished" else "#ffffff")
+            row_bg = "#2c2e34" if (several and len(shown) > 1 and q["id"] == _work_selected_id) else _WORK_MINI_BG
+            if str(row["dot"].cget("bg")) != row_bg:
+                for key in ("dot", "name", "timer", "sep", "count"):
+                    row[key].config(bg=row_bg)
     except tk.TclError:
         pass
 
@@ -7855,6 +8083,10 @@ def _work_refresh_profile_ui():
         idx = _work_profiles.index(chosen) if chosen in _work_profiles else 0
         if combo.current() != idx:
             combo.current(idx)
+        color = (chosen.get("color") if chosen else None) or "#8a8f98"
+        if str(ui["color_chip"].cget("bg")) != color:
+            ui["color_chip"].config(bg=color, activebackground=color)
+            ui["color_strip"].config(bg=color)
         text = _work_profile_link_text(chosen)
         linked = bool(chosen and chosen["window"])
         if ui["link_label"].cget("text") != text:
@@ -7928,6 +8160,46 @@ def _work_add_profile(ident=None, count: int = 0):
     _work_save(force=True)
     _work_reload_fields()
     return q
+
+
+def _work_set_color(profile: dict, color: str):
+    profile["color"] = color
+    _work_save(force=True)
+    _work_refresh_profile_ui()
+    _work_refresh_mini()
+
+
+def _work_pick_color():
+    """The little square next to the profile name: pick this profile's colour from ready-made ones."""
+    chosen = _work_selected_profile()
+    if chosen is None:
+        return
+    try:
+        pop = tk.Toplevel(_work_win)
+        pop.title("لون البروفايل")
+        pop.transient(_work_win)
+        pop.resizable(False, False)
+        x, y = _root.winfo_pointerx(), _root.winfo_pointery()
+        pop.geometry(f"+{x - 60}+{y + 10}")
+        tk.Label(pop, text=f"لون «{chosen['name'][:20]}»", font=("Segoe UI", 9, "bold")).grid(
+            row=0, column=0, columnspan=5, pady=(8, 4), padx=10)
+
+        def choose(color):
+            _work_set_color(chosen, color)
+            pop.destroy()
+
+        for i, color in enumerate(WORK_PROFILE_COLORS):
+            sw = tk.Button(pop, text="✓" if color == chosen.get("color") else "", width=3, height=1,
+                           relief="flat", bd=0, bg=color, activebackground=color, fg="white",
+                           cursor="hand2", command=lambda c=color: choose(c))
+            _theme_skip.add(str(sw))
+            sw.grid(row=1 + i // 5, column=i % 5, padx=4, pady=4)
+        tk.Frame(pop, height=4).grid(row=3, column=0)
+        _theme_apply_to(pop)
+        pop.lift()
+        pop.focus_force()
+    except tk.TclError:
+        pass
 
 
 def _work_rename_profile():
@@ -8202,6 +8474,11 @@ def _work_open_window():
         mini_button = tk.Button(topbar, text="—  تصغير", command=_work_mini_show)
         _style_button(mini_button, "neutral", font=("Segoe UI", 9, "bold"))
         mini_button.pack(side="left", ipady=2)
+        mini_pick_button = tk.Button(topbar, text="⚙ الصندوق الصغير", command=_work_mini_menu)
+        _style_button(mini_pick_button, "neutral", font=("Segoe UI", 9, "bold"))
+        mini_pick_button.pack(side="left", padx=(6, 0), ipady=2)
+        _work_ui["mini_pick_button"] = mini_pick_button
+        _new_tag(topbar, "mini_pick", [mini_pick_button], side="left", padx=(4, 0))
         if APP_MODE == "counter":
             exit_button = tk.Button(topbar, text="خروج", command=_counter_confirm_exit)
             _style_button(exit_button, "stop", font=("Segoe UI", 9, "bold"))
@@ -8213,21 +8490,35 @@ def _work_open_window():
         _work_ui["profile_bar"] = profile_bar
         profile_row = tk.Frame(profile_bar)
         profile_row.pack(fill="x")
+        small_buttons = []
         for text, command in (("🗑", _work_delete_profile), ("✎", _work_rename_profile),
                               ("＋", _work_add_profile)):
             small = tk.Button(profile_row, text=text, width=3, command=command)
             _style_button(small, "neutral", font=("Segoe UI", 11, "bold"))
             small.pack(side="left", padx=(0, 4), ipady=1)
+            small_buttons.append(small)
+        color_chip = tk.Button(profile_row, text="", width=2, relief="flat", bd=0, cursor="hand2",
+                               command=_work_pick_color)
+        _theme_skip.add(str(color_chip))
+        color_chip.pack(side="right", padx=(6, 0), fill="y")
+        _work_ui["color_chip"] = color_chip
+        _new_tag(profile_row, "profile_color", [color_chip], side="right", padx=(6, 0))
         profile_combo = ttk.Combobox(profile_row, state="readonly", justify="right",
                                      font=("Segoe UI", 11, "bold"))
         profile_combo.pack(side="right", fill="x", expand=True)
         profile_combo.bind("<<ComboboxSelected>>", _work_profile_changed)
         _work_ui["profile_combo"] = profile_combo
+        _new_tag(profile_row, "profiles", [profile_combo] + small_buttons, side="left", padx=(2, 4))
+        color_strip = tk.Frame(profile_bar, height=4)
+        _theme_skip.add(str(color_strip))
+        color_strip.pack(fill="x", pady=(5, 0))
+        _work_ui["color_strip"] = color_strip
         link_row = tk.Frame(profile_bar)
         link_row.pack(fill="x", pady=(4, 0))
         link_button = tk.Button(link_row, text="ربط بنافذة", command=_work_link_selected_with_mouse)
         _style_button(link_button, "primary", font=("Segoe UI", 9, "bold"))
         link_button.pack(side="left", ipady=1, ipadx=4)
+        _new_tag(link_row, "link_window", [link_button], side="left", padx=(6, 0))
         _work_ui["link_label"] = tk.Label(link_row, text="", font=("Segoe UI", 9), anchor="e",
                                           justify="right", wraplength=290)
         _work_ui["link_label"].pack(side="right", fill="x", expand=True)
@@ -8729,6 +9020,11 @@ def _ensure_counter_shortcut():
 # Keep the newest version first. Plain Egyptian Arabic for the players.
 # =========================================================================
 WHATS_NEW = [
+    ("1.0.35", [
+        "🎨 كل بروفايل ليه لون: دوس على المربع الملون جنب اسم البروفايل واختار لون. اللون بيظهر في الصندوق الصغير كمان.",
+        "⚙ زرار «الصندوق الصغير» (جنب تصغير) فيه قايمة البروفايلات: علّم على اللي عايز يظهر في الصندوق. كل بروفايل ليه صف فيه الاسم والوقت والعدد، ودوسة على الصف تختاره. (كليك يمين على الصندوق بيفتح نفس القايمة.)",
+        "🔴 نافذة «إيه الجديد» مبقتش بتفتح لوحدها بعد التحديث. بدالها علامة حمرا صغيرة «جديد» جنب الحاجات الجديدة، وبتختفي أول ما تدوس عليها.",
+    ]),
     ("1.0.34", [
         "👥 عدّاد «يلا نشتغل» بقى فيه بروفايلات: لكل سيرفر أو حساب بروفايل بإسمه وعدده ومؤقته وإعداداته.",
         "🔗 كل بروفايل بتربطه بنافذة المحاكي بتاعته: دوس «ربط بنافذة» وبعدين دوس بالماوس على النافذة. الرسالة بتتعد للبروفايل اللي نافذتها مربوطة بيه.",
@@ -8971,28 +9267,21 @@ def _show_onboarding(parent=None, on_close=None):
 
 
 def _maybe_show_whats_new():
-    """First start after an update: show 'What's new' once. (A brand-new install shows nothing.)"""
+    """First start after an update. 1.0.35: NO "What's new" window any more - new things carry a small
+    red tag instead (see _new_tag). The list is still one click away in Settings. A brand-new install
+    still gets the short guide once."""
     try:
         seen = str(_load_config().get("last_seen_version", "") or "")
     except Exception:
         seen = ""
-    show_new = False
     if seen != APP_VERSION:
         _save_config(last_seen_version=APP_VERSION)
-        if seen and _version_tuple(seen) < _version_tuple(APP_VERSION):
-            show_new = True
-        elif not seen and _saved_config:
-            show_new = True        # updated from a version that did not remember this yet
-    # 1.0.28: the guide comes first (once for everybody, then for new installs);
-    # "What's new" opens right after it is closed.
     try:
         guide_done = bool(_load_config().get("onboarding_done", False))
     except Exception:
         guide_done = True
     if not guide_done:
-        _show_onboarding(on_close=_show_whats_new if show_new else None)
-    elif show_new:
-        _show_whats_new()
+        _show_onboarding(on_close=None)
 
 
 def _version_tuple(text: str):
