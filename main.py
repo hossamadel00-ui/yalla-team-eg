@@ -222,7 +222,7 @@ COUNTER_APP_USER_MODEL_ID = "YallaTeamEG.WorkCounter"   # must match the install
 #   {"version": "1.0.1", "url": "https://github.com/.../YallaTeam_Setup.exe",
 #    "notes": "optional: what is new"}
 # ---------------------------------------------------------------------
-APP_VERSION = "1.0.33"
+APP_VERSION = "1.0.34"
 UPDATE_INFO_URL = "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 10
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60
@@ -3905,6 +3905,7 @@ def _pick_window_with_mouse(parent, on_pick):
                 _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
                 top = _user32.GetAncestor(_user32.WindowFromPoint(pt), 2)   # GA_ROOT
                 ident = _window_identity(top)
+                ident["hwnd"] = int(top or 0)
                 if ident.get("pid") and ident["pid"] != os.getpid() and ident.get("exe"):
                     finish(ident)
                     return
@@ -6182,7 +6183,132 @@ def _work_default_state(duration_seconds: float) -> dict:
     }
 
 
-_work = _work_default_state(WORK_DEFAULT_DURATION_MINUTES * 60)
+_work = _work_default_state(WORK_DEFAULT_DURATION_MINUTES * 60)    # = the SELECTED profile's state (see below)
+
+
+# ------------------------------------------------------- profiles (1.0.34)
+# Each profile = one account / server: its own name, message count, timer, settings
+# (duration + alert every N messages) and the emulator WINDOW it is linked to. `_work`
+# always points at the state dict of the profile that is shown in the window; sends are
+# counted into the profile whose window they came from.
+WORK_PROFILES_FILE_PATH = os.path.join(CONFIG_DIR, "work_profiles.json")
+WORK_PROFILE_HISTORY_PATH = os.path.join(CONFIG_DIR, "work_sessions_profiles.json")
+_work_profiles = []
+_work_selected_id = None
+_work_hwnd_map = {}        # window handle -> profile id (this run only; survives a changed title)
+_work_unbound = {}         # the emulator window that sent while linked to no profile
+_work_unbound_toast_at = 0.0
+_work_alert_profile = None
+_work_ignored_hwnds = set()     # windows the user chose to ignore ("تجاهل")
+
+
+def _work_new_profile(name: str, minutes: int, threshold: int, window=None, state=None) -> dict:
+    minutes = max(1, int(minutes))
+    return {"id": "p" + os.urandom(4).hex(), "name": name, "minutes": minutes,
+            "threshold": max(1, int(threshold)), "window": window,
+            "state": state if state is not None else _work_default_state(minutes * 60)}
+
+
+def _work_profile_by_id(pid):
+    for p in _work_profiles:
+        if p["id"] == pid:
+            return p
+    return None
+
+
+def _work_selected_profile():
+    return _work_profile_by_id(_work_selected_id) or (_work_profiles[0] if _work_profiles else None)
+
+
+def _work_select_profile(p: dict):
+    """Show profile `p`: `_work` becomes its state and the settings fields follow it."""
+    global _work, _work_selected_id
+    with _work_lock:
+        _work = p["state"]
+        _work_selected_id = p["id"]
+        _work_cfg["minutes"] = p["minutes"]
+        _work_cfg["threshold"] = p["threshold"]
+
+
+def _work_unique_name(name: str, ignore=None) -> str:
+    name = (name or "").strip() or "بروفايل"
+    taken = {q["name"].lower() for q in _work_profiles if q is not ignore}
+    candidate, n = name, 2
+    while candidate.lower() in taken:
+        candidate = f"{name} {n}"
+        n += 1
+    return candidate
+
+
+def _work_profile_for_window(hwnd, ident=None):
+    """The profile linked to this window, or None. Order: remembered handle, then the same
+    program + class + EXACT title (two windows of one emulator differ by title)."""
+    if not hwnd:
+        return None
+    try:
+        key = int(hwnd)
+        if ident is None:
+            ident = _classify_emulator_window(hwnd)[2] or _window_identity(hwnd)
+        exe = (ident.get("exe") or "").lower()
+        cls = (ident.get("cls") or "").lower()
+        title = (ident.get("title") or "").strip().lower()
+        if not exe:
+            return None
+        with _work_lock:
+            remembered = _work_profile_by_id(_work_hwnd_map.get(key))
+            if remembered and remembered["window"] and remembered["window"]["exe"] == exe:
+                return remembered
+            matches = [q for q in _work_profiles if q["window"]
+                       and q["window"]["exe"] == exe
+                       and (not q["window"]["cls"] or q["window"]["cls"] == cls)
+                       and q["window"]["title"].strip().lower() == title]
+            if len(matches) == 1:
+                _work_hwnd_map[key] = matches[0]["id"]
+                return matches[0]
+    except Exception:
+        pass
+    return None
+
+
+def _work_window_link(ident: dict) -> dict:
+    return {"exe": (ident.get("exe") or "").lower(), "cls": (ident.get("cls") or "").lower(),
+            "title": (ident.get("title") or "").strip()}
+
+
+def _work_bind_profile(p: dict, ident: dict):
+    """Link profile `p` to the window described by `ident` (a window belongs to ONE profile)."""
+    link = _work_window_link(ident)
+    with _work_lock:
+        for other in _work_profiles:
+            w = other["window"]
+            if other is not p and w and w["exe"] == link["exe"] and w["cls"] == link["cls"] \
+                    and w["title"].lower() == link["title"].lower():
+                other["window"] = None
+        p["window"] = link
+        for handle, pid in list(_work_hwnd_map.items()):
+            if pid == p["id"]:
+                del _work_hwnd_map[handle]
+        if ident.get("hwnd"):
+            _work_hwnd_map[int(ident["hwnd"])] = p["id"]
+    _work_save(force=True)
+
+
+def _work_note_unbound(hwnd, ident: dict):
+    """A send was seen in an emulator window that is linked to no profile: remember it and warn."""
+    global _work_unbound_toast_at
+    now = time.time()
+    if int(hwnd or 0) in _work_ignored_hwnds:
+        return
+    with _work_lock:
+        handle = int(hwnd or 0)
+        if _work_unbound.get("hwnd") != handle:
+            _work_unbound.clear()
+            _work_unbound.update({"hwnd": handle, "ident": dict(ident, hwnd=handle), "count": 0})
+        _work_unbound["count"] += 1
+        _work_unbound["t"] = now
+    if now - _work_unbound_toast_at > 15:
+        _work_unbound_toast_at = now
+        _ui_call(_work_show_toast, "النافذة دي مش مربوطة بأي بروفايل - افتح العدّاد واربطها", "#b3261e")
 
 
 # ---------------------------------------------------------------- settings
@@ -6223,6 +6349,9 @@ def _work_cfg_reload():
             "need_typing": bool(cfg.get("work_need_typing", True)),
             "need_input_bar": bool(cfg.get("work_need_input_bar", True)),
         })
+        chosen = _work_selected_profile()
+        if chosen:                       # 1.0.34: duration / alert-every belong to the profile
+            _work_cfg["minutes"], _work_cfg["threshold"] = chosen["minutes"], chosen["threshold"]
     except Exception as e:
         safe_print(f"[WARNING] Could not read the work-timer settings: {e}")
 
@@ -6277,7 +6406,7 @@ def _work_read_json(path: str, default):
 
 def _work_save(force: bool = False):
     """
-    Save the timer state. Timer buttons call it with force=True; the counter
+    Save every profile. Timer buttons call it with force=True; the counter
     only calls it plain, which writes at most once per second (a dirty flag
     makes the 250 ms tick write the rest) so rapid sending never blocks.
     """
@@ -6289,44 +6418,52 @@ def _work_save(force: bool = False):
         _work_dirty = True
         return
     with _work_lock:
-        snapshot = dict(_work)
+        snapshot = {"version": 1, "selected": _work_selected_id, "profiles": [
+            {"id": q["id"], "name": q["name"], "minutes": q["minutes"], "threshold": q["threshold"],
+             "window": dict(q["window"]) if q["window"] else None, "state": dict(q["state"])}
+            for q in _work_profiles]}
     _work_dirty = False
     _work_last_save = now
-    _work_write_json(WORK_STATE_FILE_PATH, snapshot)
+    _work_write_json(WORK_PROFILES_FILE_PATH, snapshot)
 
 
-def _work_load_history() -> list:
-    data = _work_read_json(WORK_SESSIONS_FILE_PATH, [])
-    return data if isinstance(data, list) else []
+def _work_load_history(profile_id=None) -> list:
+    data = _work_read_json(WORK_PROFILE_HISTORY_PATH, [])
+    data = data if isinstance(data, list) else []
+    if profile_id is not None:
+        data = [e for e in data if isinstance(e, dict) and e.get("profile") == profile_id]
+    return data
 
 
 def _work_append_history(entry: dict):
     """Add one finished session. ALL sessions are kept (no pruning)."""
     history = _work_load_history()
     history.append(entry)
-    _work_write_json(WORK_SESSIONS_FILE_PATH, history)
+    _work_write_json(WORK_PROFILE_HISTORY_PATH, history)
 
 
 # ------------------------------------------------------------- timer logic
-def _work_remaining(now: float = None) -> float:
+def _work_remaining(now: float = None, profile: dict = None) -> float:
     now = time.time() if now is None else now
     with _work_lock:
-        status = _work["status"]
-        if status == "running" and _work["end_ts"] is not None:
-            return max(0.0, _work["end_ts"] - now)
+        st = profile["state"] if profile else _work
+        status = st["status"]
+        if status == "running" and st["end_ts"] is not None:
+            return max(0.0, st["end_ts"] - now)
         if status == "finished":
             return 0.0
-        return max(0.0, float(_work["remaining"]))
+        return max(0.0, float(st["remaining"]))
 
 
-def _work_worked(now: float = None) -> float:
+def _work_worked(now: float = None, profile: dict = None) -> float:
     """Seconds the timer was REALLY running (paused time is not included)."""
     now = time.time() if now is None else now
     with _work_lock:
-        worked = float(_work["worked_before"])
-        if _work["status"] == "running" and _work["run_started"] is not None:
-            end = min(now, _work["end_ts"]) if _work["end_ts"] is not None else now
-            worked += max(0.0, end - _work["run_started"])
+        st = profile["state"] if profile else _work
+        worked = float(st["worked_before"])
+        if st["status"] == "running" and st["run_started"] is not None:
+            end = min(now, st["end_ts"]) if st["end_ts"] is not None else now
+            worked += max(0.0, end - st["run_started"])
         return worked
 
 
@@ -6359,21 +6496,23 @@ def _work_pause():
     _work_save(force=True)
 
 
-def _work_check_finish(now: float = None) -> bool:
+def _work_check_finish(now: float = None, profile: dict = None) -> bool:
     """Called by the tick: turn 'running' into 'finished' when the end time has passed."""
     now = time.time() if now is None else now
     with _work_lock:
-        if _work["status"] != "running" or _work["end_ts"] is None or now < _work["end_ts"]:
+        st = profile["state"] if profile else _work
+        if st["status"] != "running" or st["end_ts"] is None or now < st["end_ts"]:
             return False
-        started = _work["run_started"] if _work["run_started"] is not None else _work["end_ts"]
-        _work["worked_before"] = float(_work["worked_before"]) + max(0.0, _work["end_ts"] - started)
-        _work["remaining"] = 0.0
-        _work["end_ts"] = None
-        _work["run_started"] = None
-        _work["status"] = "finished"      # stays at 00:00:00 until "ريسيت" (no auto-restart)
-        _work["alert_shown"] = False
+        started = st["run_started"] if st["run_started"] is not None else st["end_ts"]
+        st["worked_before"] = float(st["worked_before"]) + max(0.0, st["end_ts"] - started)
+        st["remaining"] = 0.0
+        st["end_ts"] = None
+        st["run_started"] = None
+        st["status"] = "finished"      # stays at 00:00:00 until "ريسيت" (no auto-restart)
+        st["alert_shown"] = False
+        name = (profile or _work_selected_profile() or {}).get("name", "")
     _work_save(force=True)
-    _log_event("INFO", "Work timer finished", "خلصت شغل يا عم ابسط", "")
+    _log_event("INFO", "Work timer finished", f"خلصت شغل يا عم ابسط {name}".strip(), "")
     return True
 
 
@@ -6386,7 +6525,9 @@ def _work_do_reset():
         if _work["session_start"] is not None or _work["count"] > 0:
             stamp = _work["session_start"] if _work["session_start"] is not None else now
             moment = datetime.fromtimestamp(stamp)
+            current = _work_selected_profile() or {}
             entry = {
+                "profile": current.get("id"), "profile_name": current.get("name", ""),
                 "date": moment.strftime("%Y-%m-%d"),
                 "start": moment.strftime("%H:%M:%S"),
                 "worked_seconds": int(round(worked)),
@@ -6422,14 +6563,11 @@ def _work_adjust_count(delta: int):
     _work_refresh_window()
 
 
-def _work_load_state():
-    """Read work_timer.json at startup. Time kept running while the program was closed."""
-    global _work_loaded
-    _work_cfg_reload()
-    data = _work_read_json(WORK_STATE_FILE_PATH, {})
+def _work_parse_state(data, minutes: int) -> dict:
+    """One saved state dict -> a clean state (damaged values fall back to safe ones)."""
     if not isinstance(data, dict):
         data = {}
-    state = _work_default_state(_work_cfg["minutes"] * 60)
+    state = _work_default_state(minutes * 60)
 
     def num(key, default, minimum=None):
         try:
@@ -6463,30 +6601,67 @@ def _work_load_state():
             state["run_started"] = time.time()
         if state["status"] == "finished":
             state["remaining"] = 0.0
+    return state
+
+
+def _work_load_state():
+    """Read work_profiles.json at startup. Time kept running while the program was closed.
+    First run (no file): ONE empty profile, with the duration / alert-every saved in the settings."""
+    global _work_loaded
+    _work_cfg_reload()
+    data = _work_read_json(WORK_PROFILES_FILE_PATH, {})
+    profiles = []
+    if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+        for item in data["profiles"]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                minutes = max(1, int(item.get("minutes", _work_cfg["minutes"])))
+                threshold = max(1, int(item.get("threshold", _work_cfg["threshold"])))
+            except (TypeError, ValueError):
+                minutes, threshold = _work_cfg["minutes"], _work_cfg["threshold"]
+            link = item.get("window")
+            if not (isinstance(link, dict) and str(link.get("exe", "")).strip()):
+                link = None
+            else:
+                link = {"exe": str(link["exe"]).lower(), "cls": str(link.get("cls", "")).lower(),
+                        "title": str(link.get("title", ""))}
+            profile = _work_new_profile(str(item.get("name") or "بروفايل"), minutes, threshold, link,
+                                        _work_parse_state(item.get("state"), minutes))
+            if isinstance(item.get("id"), str) and item["id"]:
+                profile["id"] = item["id"]
+            profiles.append(profile)
+    if not profiles:
+        profiles = [_work_new_profile("بروفايل 1", _work_cfg["minutes"], _work_cfg["threshold"])]
     with _work_lock:
-        _work.clear()
-        _work.update(state)
+        _work_profiles[:] = profiles
+    chosen = _work_profile_by_id(data.get("selected")) if isinstance(data, dict) else None
+    _work_select_profile(chosen or profiles[0])
     _work_loaded = True
-    _work_check_finish()      # finished while the program was closed -> the tick shows the alert
+    for q in list(_work_profiles):
+        _work_check_finish(profile=q)     # finished while the program was closed -> the tick shows the alert
 
 
 # ----------------------------------------------------------- send counting
-def _work_register_send(stamp: float, pos=None) -> bool:
+def _work_register_send(stamp: float, pos=None, profile: dict = None) -> bool:
     """One detected send. Worker thread. Two sends within ~0.33 s are ONE message.
-    'pos' = (x, y) on the screen where it was counted: the small "+1" appears there."""
+    'pos' = (x, y) on the screen where it was counted: the small "+1" appears there.
+    'profile' = the profile that owns the window the send came from."""
     global _work_last_counted
+    profile = profile or _work_selected_profile()
     with _work_lock:
         if stamp - _work_last_counted < WORK_DOUBLE_SEND_SECONDS:
             return False
         _work_last_counted = stamp
-        _work["count"] = int(_work["count"]) + 1
-        count = _work["count"]
+        profile["state"]["count"] = int(profile["state"]["count"]) + 1
+        count = profile["state"]["count"]
+        many = len(_work_profiles) > 1
     _work_save()   # throttled
     if _work_cfg.get("show_plus", True):
         _ui_call(_work_show_plus, pos, count)
-    threshold = _work_cfg["threshold"]
+    threshold = profile["threshold"]
     if threshold > 0 and count % threshold == 0:
-        _ui_call(_work_show_toast, f"خلصت {count} رسالة")
+        _ui_call(_work_show_toast, (f"{profile['name']}: " if many else "") + f"خلصت {count} رسالة")
     return True
 
 
@@ -7021,7 +7196,9 @@ def _work_foreground_emulator():
     if not hwnd:
         return None, None
     name = _get_foreground_process_name()
-    if not _work_is_emulator(name, _work_window_title(hwnd)):
+    if not (_work_is_emulator(name, _work_window_title(hwnd))
+            or _classify_emulator_window(hwnd)[0]
+            or _work_profile_for_window(hwnd) is not None):
         return None, None
     rect = wintypes.RECT()
     if not _w_user32.GetWindowRect(hwnd, ctypes.byref(rect)):
@@ -7124,6 +7301,8 @@ def _work_handle_event(event):
         return                                  # emulator is not in front: no counting (no log line either)
     if kind not in ("enter", "click"):
         return
+    ident = _classify_emulator_window(hwnd)[2] or _window_identity(hwnd)
+    profile = _work_profile_for_window(hwnd, ident)
     x, y = (event[1], event[2]) if kind == "click" else (None, None)
     typed = (not _work_cfg.get("need_typing", True)) or _work_typed_before(stamp, hwnd)
     if not typed:
@@ -7149,8 +7328,12 @@ def _work_handle_event(event):
     if _work_send_was_blocked(stamp):
         _work_log(kind, "NOT counted - the translator blocked it (still Arabic)")
         return
-    if _work_register_send(stamp, pos):
-        _work_log(kind, f"COUNTED (#{_work.get('count')})")
+    if profile is None:
+        _work_log(kind, "NOT counted - this window is not linked to any profile")
+        _work_note_unbound(hwnd, ident)
+        return
+    if _work_register_send(stamp, pos, profile):
+        _work_log(kind, f"COUNTED ({profile['name']} #{profile['state'].get('count')})")
     else:
         _work_log(kind, "NOT counted - same message as the one just counted (double send)")
 
@@ -7276,14 +7459,15 @@ def _work_close_alert():
 def _work_dismiss_alert():
     """The user closed the 'خلصت شغل' alert: it will not come back at the next start."""
     with _work_lock:
-        _work["alert_shown"] = True
+        target = _work_alert_profile["state"] if _work_alert_profile else _work
+        target["alert_shown"] = True
     _work_save(force=True)
     _work_close_alert()
 
 
-def _work_show_alert():
+def _work_show_alert(profile: dict = None):
     """Topmost 'خلصت شغل يا عم ابسط' window. It stays until the user closes it."""
-    global _work_alert_win
+    global _work_alert_win, _work_alert_profile
     try:
         if _work_alert_win is not None and _work_alert_win.winfo_exists():
             return
@@ -7292,13 +7476,18 @@ def _work_show_alert():
     try:
         win = tk.Toplevel(_root)
         _work_alert_win = win
+        _work_alert_profile = profile
         _theme_skip.add(str(win))
         win.title("يلا نشتغل")
         win.configure(bg="#b3261e")
         win.attributes("-topmost", True)
         win.resizable(False, False)
+        many = len(_work_profiles) > 1 and profile is not None
         tk.Label(win, text="خلصت شغل يا عم ابسط", font=("Segoe UI", 26, "bold"),
-                 fg="white", bg="#b3261e", padx=50, pady=34).pack()
+                 fg="white", bg="#b3261e", padx=50, pady=(34 if not many else 22)).pack()
+        if many:
+            tk.Label(win, text=profile["name"], font=("Segoe UI", 16, "bold"),
+                     fg="white", bg="#b3261e").pack(pady=(0, 14))
         button = tk.Button(win, text="تمام", font=("Segoe UI", 12, "bold"), relief="flat", bd=0,
                            bg="white", fg="#b3261e", activebackground="#f2f2f2", cursor="hand2",
                            padx=30, pady=6, command=_work_dismiss_alert)
@@ -7313,7 +7502,7 @@ def _work_show_alert():
         _work_problem("Work timer alert", exc=e, counts_as_failure=False)
 
 
-def _work_show_toast(text: str):
+def _work_show_toast(text: str, color: str = "#1b8a3a"):
     """Small topmost message that disappears by itself (the 'خلصت N رسالة' notice)."""
     global _work_toast_win
     try:
@@ -7327,8 +7516,8 @@ def _work_show_toast(text: str):
         _theme_skip.add(str(win))
         win.overrideredirect(True)
         win.attributes("-topmost", True)
-        win.configure(bg="#1b8a3a")
-        tk.Label(win, text=text, font=("Segoe UI", 16, "bold"), fg="white", bg="#1b8a3a",
+        win.configure(bg=color)
+        tk.Label(win, text=text, font=("Segoe UI", 16, "bold"), fg="white", bg=color,
                  padx=28, pady=14).pack()
         win.update_idletasks()
         w, h = win.winfo_reqwidth(), win.winfo_reqheight()
@@ -7454,6 +7643,8 @@ def _work_mini_show():
         frame.pack(fill="both", expand=True)
         dot = tk.Label(frame, text="●", font=("Segoe UI", 10), fg="#8a8f98", bg=_WORK_MINI_BG)
         dot.pack(side="left", padx=(10, 4))
+        pname = tk.Label(frame, text="", font=("Segoe UI", 9, "bold"), fg="#a0a4aa", bg=_WORK_MINI_BG)
+        pname.pack(side="left", padx=(0, 6))
         timer = tk.Label(frame, text="00:00:00", font=("Consolas", 16, "bold"), fg="#ffffff", bg=_WORK_MINI_BG)
         timer.pack(side="left")
         tk.Label(frame, text="│", font=("Segoe UI", 14), fg="#4a4e55", bg=_WORK_MINI_BG).pack(side="left", padx=8)
@@ -7465,7 +7656,7 @@ def _work_mini_show():
         restore.bind("<Button-1>", lambda e: _work_mini_hide(True))
         restore.bind("<Enter>", lambda e: restore.config(fg="#ffffff"))
         restore.bind("<Leave>", lambda e: restore.config(fg="#a0a4aa"))
-        _work_mini_ui.update({"dot": dot, "timer": timer, "count": count})
+        _work_mini_ui.update({"dot": dot, "timer": timer, "count": count, "name": pname})
 
         # Drag with the left mouse button from anywhere on the box; double-click = back to the big window.
         drag = {"dx": 0, "dy": 0}
@@ -7485,7 +7676,7 @@ def _work_mini_show():
             except Exception:
                 pass
 
-        for widget in (frame, dot, timer, count):
+        for widget in (frame, dot, pname, timer, count):
             widget.bind("<ButtonPress-1>", press)
             widget.bind("<B1-Motion>", motion)
             widget.bind("<ButtonRelease-1>", release)
@@ -7523,6 +7714,10 @@ def _work_refresh_mini():
         if _work_mini_ui["count"].cget("text") != str(count):
             _work_mini_ui["count"].config(text=str(count))
         _work_mini_ui["dot"].config(fg=_WORK_STATUS_DOT.get(status, "#8a8f98"))
+        chosen = _work_selected_profile()
+        name_text = (chosen["name"][:14] if chosen and len(_work_profiles) > 1 else "")
+        if _work_mini_ui["name"].cget("text") != name_text:
+            _work_mini_ui["name"].config(text=name_text)
         _work_mini_ui["timer"].config(fg="#ff6b61" if status == "finished" else "#ffffff")
     except tk.TclError:
         pass
@@ -7545,7 +7740,7 @@ def _work_refresh_history():
         if listbox is None or not listbox.winfo_exists():
             return
         listbox.delete(0, "end")
-        for entry in reversed(_work_load_history()):        # newest first
+        for entry in reversed(_work_load_history(_work_selected_id)):        # newest first
             listbox.insert("end", f"{entry.get('date', '?')} | "
                                   f"{_work_format_worked(entry.get('worked_seconds', 0))} | "
                                   f"{entry.get('count', 0)} رسالة")
@@ -7586,6 +7781,7 @@ def _work_refresh_window():
             ui["count"].config(text=str(count))
     except (tk.TclError, KeyError):
         pass
+    _work_refresh_profile_ui()
 
 
 def _work_on_main_button():
@@ -7621,8 +7817,11 @@ def _work_save_settings_from_window():
     if total_minutes < 1 or hours < 0 or minutes < 0 or threshold < 1:
         say("المدة لازم تكون دقيقة على الأقل والعدد 1 على الأقل", False)
         return
-    _save_config(work_duration_minutes=total_minutes, work_msg_threshold=threshold,
-                 work_emulators=ui["emulators"].get(), work_color_check=bool(ui["color_check"].get()),
+    chosen = _work_selected_profile()
+    if chosen:
+        with _work_lock:
+            chosen["minutes"], chosen["threshold"] = total_minutes, threshold
+    _save_config(work_emulators=ui["emulators"].get(), work_color_check=bool(ui["color_check"].get()),
                  work_strict_shape=bool(ui["strict_shape"].get()),
                  work_show_plus=bool(ui["show_plus"].get()),
                  work_need_typing=bool(ui["need_typing"].get()),
@@ -7632,6 +7831,180 @@ def _work_save_settings_from_window():
     _work_apply_duration()
     _work_refresh_window()
     say("اتحفظت ✓")
+
+
+# ------------------------------------------------------ profiles: window UI
+def _work_profile_link_text(q) -> str:
+    link = q.get("window") if q else None
+    if not link:
+        return "مش مربوط بنافذة - دوس «ربط بنافذة» وبعدين دوس على نافذة المحاكي"
+    return f"النافذة: {(link.get('title') or '?')[:34]}  ({link['exe']})"
+
+
+def _work_refresh_profile_ui():
+    """Keep the profile list, the 'linked window' line and the 'unlinked window' banner current."""
+    ui = _work_ui
+    combo = ui.get("profile_combo")
+    try:
+        if combo is None or not combo.winfo_exists():
+            return
+        names = [q["name"] for q in _work_profiles]
+        if list(combo.tk.splitlist(combo.cget("values"))) != names:
+            combo.config(values=names)
+        chosen = _work_selected_profile()
+        idx = _work_profiles.index(chosen) if chosen in _work_profiles else 0
+        if combo.current() != idx:
+            combo.current(idx)
+        text = _work_profile_link_text(chosen)
+        linked = bool(chosen and chosen["window"])
+        if ui["link_label"].cget("text") != text:
+            ui["link_label"].config(text=text, fg="#1b8a3a" if linked else "#b06a00")
+        with _work_lock:
+            pending = dict(_work_unbound)
+        frame = ui["unbound_frame"]
+        if pending.get("count") and chosen:
+            who = (pending["ident"].get("title") or pending["ident"].get("exe") or "?")[:30]
+            message = f"فيه {pending['count']} رسالة اتبعتت من نافذة مش مربوطة: «{who}»"
+            if ui["unbound_text"].cget("text") != message:
+                ui["unbound_text"].config(text=message)
+            bind_text = f"ربطها بـ «{chosen['name'][:16]}»"
+            if ui["unbound_bind"].cget("text") != bind_text:
+                ui["unbound_bind"].config(text=bind_text)
+            if not frame.winfo_ismapped():
+                frame.pack(fill="x", padx=18, pady=(6, 0), after=ui["profile_bar"])
+        elif frame.winfo_ismapped():
+            frame.pack_forget()
+    except (tk.TclError, KeyError, ValueError):
+        pass
+
+
+def _work_reload_fields():
+    """After the selected profile changed: refill the duration / alert fields, history, counter."""
+    ui = _work_ui
+    try:
+        ui["hours"].set(str(_work_cfg["minutes"] // 60))
+        ui["minutes"].set(str(_work_cfg["minutes"] % 60))
+        ui["threshold"].set(str(_work_cfg["threshold"]))
+    except KeyError:
+        pass
+    _work_refresh_history()
+    _work_refresh_window()
+    _work_refresh_mini()
+
+
+def _work_profile_changed(event=None):
+    combo = _work_ui.get("profile_combo")
+    try:
+        idx = combo.current()
+    except (tk.TclError, AttributeError):
+        return
+    if 0 <= idx < len(_work_profiles) and _work_profiles[idx] is not _work_selected_profile():
+        _work_select_profile(_work_profiles[idx])
+        _work_save(force=True)
+        _work_reload_fields()
+
+
+def _work_ask_name(title: str, prompt: str, initial: str = ""):
+    from tkinter import simpledialog
+    return simpledialog.askstring(title, prompt, initialvalue=initial, parent=_work_win)
+
+
+def _work_add_profile(ident=None, count: int = 0):
+    """'＋': a new profile (copies the duration / alert-every of the current one)."""
+    base = _work_selected_profile()
+    default = (ident.get("title") if ident else "") or f"بروفايل {len(_work_profiles) + 1}"
+    name = _work_ask_name("بروفايل جديد", "اسم البروفايل (مثلًا: سيرفر 12):", default[:30])
+    if name is None:
+        return None
+    q = _work_new_profile(_work_unique_name(name),
+                          base["minutes"] if base else WORK_DEFAULT_DURATION_MINUTES,
+                          base["threshold"] if base else WORK_DEFAULT_THRESHOLD)
+    q["state"]["count"] = max(0, int(count))
+    with _work_lock:
+        _work_profiles.append(q)
+    if ident:
+        _work_bind_profile(q, ident)
+    _work_select_profile(q)
+    _work_save(force=True)
+    _work_reload_fields()
+    return q
+
+
+def _work_rename_profile():
+    chosen = _work_selected_profile()
+    name = _work_ask_name("تغيير الاسم", "الاسم الجديد:", chosen["name"])
+    if name is None or not name.strip():
+        return
+    chosen["name"] = _work_unique_name(name, ignore=chosen)
+    _work_save(force=True)
+    _work_refresh_profile_ui()
+    _work_refresh_mini()
+
+
+def _work_delete_profile():
+    chosen = _work_selected_profile()
+    if len(_work_profiles) <= 1:
+        messagebox.showinfo("مسح بروفايل", "لازم يفضل بروفايل واحد على الأقل.", parent=_work_win)
+        return
+    if not messagebox.askyesno("مسح بروفايل",
+                               f"متأكد إنك عايز تمسح «{chosen['name']}»؟\n"
+                               "العدّاد والمؤقت بتوعه هيتمسحوا (سجل الجلسات القديم هيفضل محفوظ).",
+                               parent=_work_win):
+        return
+    index = _work_profiles.index(chosen)
+    with _work_lock:
+        _work_profiles.remove(chosen)
+        for handle, pid in list(_work_hwnd_map.items()):
+            if pid == chosen["id"]:
+                del _work_hwnd_map[handle]
+    _work_select_profile(_work_profiles[max(0, index - 1)])
+    _work_save(force=True)
+    _work_reload_fields()
+
+
+def _work_link_selected_with_mouse():
+    """'ربط بنافذة': click the emulator window with the mouse; the selected profile counts that window."""
+    chosen = _work_selected_profile()
+
+    def done(ident):
+        _work_bind_profile(chosen, ident)
+        with _work_lock:
+            if _work_unbound.get("hwnd") == ident.get("hwnd"):
+                _work_unbound.clear()
+        _work_refresh_profile_ui()
+
+    _pick_window_with_mouse(_work_win, done)
+
+
+def _work_unbound_link_selected():
+    with _work_lock:
+        pending = dict(_work_unbound)
+    if not pending.get("ident"):
+        return
+    chosen = _work_selected_profile()
+    _work_bind_profile(chosen, pending["ident"])
+    with _work_lock:
+        chosen["state"]["count"] = int(chosen["state"]["count"]) + int(pending["count"])
+        _work_unbound.clear()
+    _work_save(force=True)
+    _work_refresh_window()
+    _work_refresh_mini()
+
+
+def _work_unbound_new_profile():
+    with _work_lock:
+        pending = dict(_work_unbound)
+    if not pending.get("ident"):
+        return
+    if _work_add_profile(pending["ident"], pending["count"]) is not None:
+        with _work_lock:
+            _work_unbound.clear()
+
+
+def _work_unbound_ignore():
+    with _work_lock:
+        _work_ignored_hwnds.add(int(_work_unbound.get("hwnd") or 0))
+        _work_unbound.clear()
 
 
 def _work_pick_current_window():
@@ -7819,9 +8192,9 @@ def _work_open_window():
         win.title(f"{COUNTER_APP_NAME}  v{APP_VERSION}")
         win.resizable(False, True)
         x = (win.winfo_screenwidth() - 440) // 2
-        y = max(10, (win.winfo_screenheight() - 800) // 2)
-        win.geometry(f"440x800+{x}+{y}")
-        win.minsize(440, 660)
+        y = max(10, (win.winfo_screenheight() - 900) // 2)
+        win.geometry(f"440x900+{x}+{y}")
+        win.minsize(440, 740)
 
         # ---- top bar: "تصغير" = only the time + count in a small box you can move anywhere ----
         topbar = tk.Frame(win)
@@ -7833,6 +8206,49 @@ def _work_open_window():
             exit_button = tk.Button(topbar, text="خروج", command=_counter_confirm_exit)
             _style_button(exit_button, "stop", font=("Segoe UI", 9, "bold"))
             exit_button.pack(side="right", ipady=2)
+
+        # ---- profiles (1.0.34): one per account / server, each linked to its own emulator window ----
+        profile_bar = tk.Frame(win)
+        profile_bar.pack(fill="x", padx=18, pady=(8, 0))
+        _work_ui["profile_bar"] = profile_bar
+        profile_row = tk.Frame(profile_bar)
+        profile_row.pack(fill="x")
+        for text, command in (("🗑", _work_delete_profile), ("✎", _work_rename_profile),
+                              ("＋", _work_add_profile)):
+            small = tk.Button(profile_row, text=text, width=3, command=command)
+            _style_button(small, "neutral", font=("Segoe UI", 11, "bold"))
+            small.pack(side="left", padx=(0, 4), ipady=1)
+        profile_combo = ttk.Combobox(profile_row, state="readonly", justify="right",
+                                     font=("Segoe UI", 11, "bold"))
+        profile_combo.pack(side="right", fill="x", expand=True)
+        profile_combo.bind("<<ComboboxSelected>>", _work_profile_changed)
+        _work_ui["profile_combo"] = profile_combo
+        link_row = tk.Frame(profile_bar)
+        link_row.pack(fill="x", pady=(4, 0))
+        link_button = tk.Button(link_row, text="ربط بنافذة", command=_work_link_selected_with_mouse)
+        _style_button(link_button, "primary", font=("Segoe UI", 9, "bold"))
+        link_button.pack(side="left", ipady=1, ipadx=4)
+        _work_ui["link_label"] = tk.Label(link_row, text="", font=("Segoe UI", 9), anchor="e",
+                                          justify="right", wraplength=290)
+        _work_ui["link_label"].pack(side="right", fill="x", expand=True)
+
+        # banner shown only while a send came from a window that no profile owns
+        unbound_frame = tk.Frame(win, bg="#b3261e")
+        _theme_skip.add(str(unbound_frame))
+        _work_ui["unbound_frame"] = unbound_frame
+        _work_ui["unbound_text"] = tk.Label(unbound_frame, text="", font=("Segoe UI", 10, "bold"),
+                                            fg="white", bg="#b3261e", wraplength=390, justify="right")
+        _work_ui["unbound_text"].pack(fill="x", padx=8, pady=(6, 4))
+        unbound_buttons = tk.Frame(unbound_frame, bg="#b3261e")
+        unbound_buttons.pack(fill="x", padx=8, pady=(0, 6))
+        for key, text, command in (("unbound_bind", "ربطها بالبروفايل ده", _work_unbound_link_selected),
+                                   ("unbound_new", "بروفايل جديد", _work_unbound_new_profile),
+                                   ("unbound_ignore", "تجاهل", _work_unbound_ignore)):
+            button = tk.Button(unbound_buttons, text=text, command=command, font=("Segoe UI", 9, "bold"),
+                               relief="flat", bd=0, bg="white", fg="#b3261e", activebackground="#f2f2f2",
+                               cursor="hand2", padx=8, pady=3)
+            button.pack(side="right", padx=3)
+            _work_ui[key] = button
 
         # ---- timer ----
         _work_ui["timer"] = tk.Label(win, text="00:00:00", font=("Consolas", 46, "bold"))
@@ -7944,11 +8360,13 @@ def _work_open_window():
 def _work_tick():
     """Every 250 ms on the Tk main thread: finish detection, alert, delayed save, window refresh."""
     try:
-        _work_check_finish()
+        for q in list(_work_profiles):
+            _work_check_finish(profile=q)
         with _work_lock:
-            need_alert = _work["status"] == "finished" and not _work["alert_shown"]
-        if need_alert:
-            _work_show_alert()
+            need_alert = next((q for q in _work_profiles if q["state"]["status"] == "finished"
+                               and not q["state"]["alert_shown"]), None)
+        if need_alert is not None:
+            _work_show_alert(need_alert)
         if _work_dirty and time.monotonic() - _work_last_save >= WORK_SAVE_THROTTLE_SECONDS:
             _work_save(force=True)
         _work_refresh_window()
@@ -8311,6 +8729,12 @@ def _ensure_counter_shortcut():
 # Keep the newest version first. Plain Egyptian Arabic for the players.
 # =========================================================================
 WHATS_NEW = [
+    ("1.0.34", [
+        "👥 عدّاد «يلا نشتغل» بقى فيه بروفايلات: لكل سيرفر أو حساب بروفايل بإسمه وعدده ومؤقته وإعداداته.",
+        "🔗 كل بروفايل بتربطه بنافذة المحاكي بتاعته: دوس «ربط بنافذة» وبعدين دوس بالماوس على النافذة. الرسالة بتتعد للبروفايل اللي نافذتها مربوطة بيه.",
+        "⚠️ لو بعتّ رسالة من نافذة مش مربوطة بأي بروفايل بيظهرلك تنبيه، وتقدر تربطها ببروفايل أو تعمل بروفايل جديد ليها.",
+        "🆕 العدّاد بدأ من الصفر (السجل القديم لسه محفوظ على جهازك بس مش بيظهر).",
+    ]),
     ("1.0.33", [
         "➕ زرار «اختار نافذة المحاكي» بقى ظاهر في النافذة الرئيسية. دوس عليه وبعدين دوس بالماوس على نافذة المحاكي.",
     ]),
