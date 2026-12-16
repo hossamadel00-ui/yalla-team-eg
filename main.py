@@ -264,7 +264,7 @@ COUNTER_APP_USER_MODEL_ID = "YallaTeamEG.WorkCounter"   # must match the install
 #   {"version": "1.0.1", "url": "https://github.com/.../YallaTeam_Setup.exe",
 #    "notes": "optional: what is new"}
 # ---------------------------------------------------------------------
-APP_VERSION = "1.0.37"
+APP_VERSION = "1.0.38"
 UPDATE_INFO_URL = "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 10
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60
@@ -545,6 +545,8 @@ NEW_FEATURES = {            # feature id -> the version that added it
     "link_window": "1.0.34",
     "mini_pick": "1.0.35",
     "profile_color": "1.0.35",
+    "arabic_style": "1.0.38",
+    "erase_mode": "1.0.38",
 }
 
 
@@ -780,6 +782,16 @@ if _IS_WINDOWS:
     _user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
     _user32.CountClipboardFormats.restype = ctypes.c_int
     _user32.CountClipboardFormats.argtypes = []
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.IsWindowVisible.restype = wintypes.BOOL
+    _user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    _user32.GetWindow.restype = wintypes.HWND
+    _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    _user32.GetWindowTextLengthW.restype = ctypes.c_int
+    _user32.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
+    _user32.EnumWindows.restype = wintypes.BOOL
+    _user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+    _user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.CloseHandle.restype = wintypes.BOOL
@@ -810,6 +822,28 @@ _KEYS_CTRL_A = [_SC_CTRL, _SC_A]
 _KEYS_CTRL_C = [_SC_CTRL, _SC_C]
 _KEYS_CTRL_V = [_SC_CTRL, _SC_V]
 _KEYS_BACKSPACE = [_SC_BACKSPACE]
+_KEYS_CTRL_BACKSPACE = [_SC_CTRL, _SC_BACKSPACE]   # 1.0.38: erase one word
+
+
+def _open_clipboard_retry(tries: int = 10, wait: float = 0.02) -> bool:
+    """1.0.38: OpenClipboard fails while another program holds it (BlueStacks reads it all the time
+    to copy it into Android). Try again a few times instead of giving up at once."""
+    for attempt in range(tries):
+        try:
+            if _user32.OpenClipboard(None):
+                return True
+        except Exception:
+            return False
+        if attempt < tries - 1:
+            time.sleep(wait)
+    return False
+
+
+def _clipboard_has_text() -> bool:
+    try:
+        return bool(_user32.IsClipboardFormatAvailable(_CF_UNICODETEXT))
+    except Exception:
+        return False
 
 
 def _get_clipboard_text():
@@ -821,7 +855,7 @@ def _get_clipboard_text():
     if not _IS_WINDOWS:
         return None
     try:
-        if not _user32.OpenClipboard(None):
+        if not _open_clipboard_retry():
             return None
         try:
             handle = _user32.GetClipboardData(_CF_UNICODETEXT)
@@ -840,12 +874,29 @@ def _get_clipboard_text():
         return None
 
 
+# 1.0.38: clipboard changes made by the program itself (pasting a translation, putting your old
+# clipboard back). The auto-popup watcher skips these, so it only reacts to YOUR copies.
+_own_clipboard_seqs = set()
+
+
 def _set_clipboard_text(text: str) -> bool:
+    """Set the clipboard to 'text' and remember that this change was ours. Never raises."""
+    ok = _set_clipboard_text_raw(text)
+    if ok:
+        seq = _get_clipboard_sequence()
+        if seq is not None:
+            if len(_own_clipboard_seqs) > 200:
+                _own_clipboard_seqs.clear()
+            _own_clipboard_seqs.add(seq)
+    return ok
+
+
+def _set_clipboard_text_raw(text: str) -> bool:
     """Set the clipboard to 'text'. Returns True on success. Never raises."""
     if not _IS_WINDOWS:
         return False
     try:
-        if not _user32.OpenClipboard(None):
+        if not _open_clipboard_retry():
             return False
         try:
             _user32.EmptyClipboard()
@@ -1005,16 +1056,6 @@ _ocr_trigger_key = _saved_config.get("ocr_trigger_key", "alt+4")
 _ocr_trigger_components = {p.strip() for p in _ocr_trigger_key.split("+")}
 _ocr_hotkey_handle = None
 
-# ---- Fallback engine: if the PRIMARY engine (_translate_engine) fails
-# for a given translation, we immediately retry that same sentence,
-# ONCE, with this engine instead. The saved primary engine never
-# changes because of this - next translation still starts with the
-# primary engine again. Stored as:
-#   "none"                    -> no fallback
-#   "<engine>"                -> one of ENGINE_PRESETS (except "custom")
-#   "custom:<provider name>"  -> a specific saved custom provider
-_fallback_engine = _saved_config.get("fallback_engine", "none")
-
 # ---- Target language: the "other side" of the Arabic <-> X pair (see
 # TARGET_LANGUAGE_PRESETS above). Defaults to English, matching the
 # program's original behavior; change it from Settings -> General.
@@ -1063,6 +1104,13 @@ TONE_PRESETS = {
                     "and keep every number and name exactly.",
 }
 TONE_ORDER = ["normal", "formal", "casual", "gamer", "street", "street+gamer"]
+
+# 1.0.38: how translations INTO Arabic are written (AI engines only; the free engines always give fusha).
+ARABIC_STYLES = {"egyptian": "عامية مصرية", "fusha": "عربي فصحى"}
+ARABIC_STYLE_BY_LABEL = {label: key for key, label in ARABIC_STYLES.items()}
+_arabic_style = _saved_config.get("arabic_style", "egyptian")
+if _arabic_style not in ARABIC_STYLES:
+    _arabic_style = "egyptian"
 DEFAULT_TONE = "normal"
 _translation_tone = _saved_config.get("translation_tone", DEFAULT_TONE)
 if _translation_tone not in TONE_PRESETS:
@@ -1119,7 +1167,16 @@ EMULATOR_BACKSPACE_DELAY = 0.05
 # Now it erases exactly what was typed (slowly, so the emulator does not drop any).
 EMULATOR_EXTRA_BACKSPACES = 0
 _guard_enabled = bool(_saved_config.get("guard_block_arabic", True))
-_guard_clear_field = bool(_saved_config.get("guard_clear_field", False))
+_guard_clear_field = bool(_saved_config.get("guard_clear_field", False))   # 1.0.38: replaced by _erase_mode
+
+# 1.0.38: how the typed Arabic is erased and the translation put in its place - one setting for
+# every program and emulator (main window "المسح واللصق").
+ERASE_MODES = {"word": "بالكلمة", "fast": "سريعة (تحديد الكل)", "char": "حرف حرف (القديمة)"}
+ERASE_MODE_BY_LABEL = {label: key for key, label in ERASE_MODES.items()}
+_erase_mode = _saved_config.get("erase_mode", "word")
+if _erase_mode not in ERASE_MODES:
+    _erase_mode = "word"
+
 _raw_guard_apps = _saved_config.get("guard_apps", DEFAULT_GUARD_APPS)
 _guard_apps = {str(a).strip().lower() for a in (_raw_guard_apps if isinstance(_raw_guard_apps, list)
                                                 else DEFAULT_GUARD_APPS) if str(a).strip()}
@@ -1315,30 +1372,66 @@ def _forget_emulator_cache():
     _emu_cache.update({"hwnd": None, "t": 0.0})
 
 
-def _paste_text_via_clipboard(text: str) -> bool:
+# 1.0.38: Android emulators keep their OWN clipboard and copy Windows' clipboard into it a moment
+# later. Pasting at once (or putting the old clipboard back at once) made them paste the OLD text.
+EMULATOR_PASTE_WAIT = 0.2        # seconds between "translation on the clipboard" and Ctrl+V
+EMULATOR_RESTORE_AFTER = 1.5     # seconds before the old clipboard is put back (in the background)
+_paste_generation = [0]
+_paste_failed_reason = [""]
+_paste_pending = {"text": None, "previous": None}   # a restore that has not happened yet
+
+
+def _paste_text_via_clipboard(text: str, emulator: bool = False) -> bool:
     """
     Put 'text' on the clipboard, send Ctrl+V, then restore the old clipboard
     TEXT. Returns False (and does nothing) if the clipboard currently holds
     something that is not text (image/files) - restoring that is impossible,
     so the caller types the text key-by-key instead.
+    In an emulator: wait a little before Ctrl+V and restore the old clipboard later, in the background.
     """
     if not _IS_WINDOWS:
         return False
     previous = _get_clipboard_text()
+    if previous is None and _clipboard_has_text():
+        previous = _get_clipboard_text()            # it was busy: one more try
+    if _paste_pending["text"] is not None and previous == _paste_pending["text"]:
+        previous = _paste_pending["previous"]       # still our own earlier paste: keep the user's text
     try:
-        if previous is None and _user32.CountClipboardFormats() > 0:
+        # In an emulator the clipboard often holds the emulator's own non-text data: paste anyway there.
+        if (not emulator and previous is None and _user32.CountClipboardFormats() > 0
+                and not _clipboard_has_text()):
+            _paste_failed_reason[0] = "في الحافظة صورة أو ملف (مش نص)، فاتكتبت حرف حرف عشان منضيعهاش"
             return False
     except Exception:
-        return False
+        pass
     if not _set_clipboard_text(text):
+        _paste_failed_reason[0] = "الحافظة كانت مشغولة من برنامج تاني (زي المحاكي)"
         if previous is not None:
             _set_clipboard_text(previous)
         return False
-    time.sleep(0.05)
+    _paste_generation[0] += 1
+    generation = _paste_generation[0]
+    time.sleep(EMULATOR_PASTE_WAIT if emulator else 0.05)
     keyboard.send(_KEYS_CTRL_V)
-    time.sleep(0.25)  # let the target app read the clipboard before we restore it
-    if previous is not None:
+    _paste_pending.update(text=None, previous=None)
+    if previous is None:
+        return True
+    if not emulator:
+        time.sleep(0.25)  # let the target app read the clipboard before we restore it
         _set_clipboard_text(previous)
+        return True
+
+    _paste_pending.update(text=text, previous=previous)
+
+    def restore_later():
+        time.sleep(EMULATOR_RESTORE_AFTER)
+        # Only if nothing else was pasted meanwhile and the clipboard still holds our text.
+        if _paste_generation[0] == generation:
+            if _get_clipboard_text() == text:
+                _set_clipboard_text(previous)
+            _paste_pending.update(text=None, previous=None)
+
+    threading.Thread(target=restore_later, daemon=True).start()
     return True
 
 
@@ -1359,7 +1452,8 @@ def _cache_key(sentence: str, direction: str):
         engine_id = f"gemini:{GEMINI_MODEL}"
     else:
         engine_id = _translate_engine
-    return (sentence, direction, engine_id, _translation_tone)
+    return (sentence, direction, engine_id, _translation_tone,
+            _arabic_style if direction.endswith("-ar") else "")
 
 
 def _cache_lookup(key):
@@ -2028,31 +2122,6 @@ def _report_success(where: str, detail: str = ""):
     _refresh_usage()  # at most once a minute
 
 
-def _report_fallback_if_used(where: str, fallback_info):
-    """
-    If 'fallback_info' is set (primary_exc, fallback_display_name),
-    show a clear notice that the PRIMARY engine failed for this
-    translation and the FALLBACK engine produced the result instead.
-    Called right before _report_success() for a translation that
-    succeeded via fallback. Does nothing if fallback_info is None.
-    """
-    if not fallback_info:
-        return
-    primary_exc, fallback_name = fallback_info
-    cause, _quick_fix, _action = _diagnose(primary_exc)
-    _notify(
-        f"{where} (via fallback engine)",
-        f"The primary engine ('{_translate_engine}') failed: {cause}\n\n"
-        f"Result came from the fallback engine ('{fallback_name}') instead.",
-        level="warning",
-    )
-    _log_event(
-        "WARN", f"{where} — fallback engine used",
-        f"Primary engine '{_translate_engine}' failed: {cause}",
-        f"Used fallback engine '{fallback_name}' for this translation instead.",
-    )
-
-
 def _remember_job(kind: str, text: str, direction: str = "ar-en"):
     """Store the last translation attempt so 'Quick fix -> retry' can repeat it."""
     global _last_job
@@ -2246,6 +2315,7 @@ def _on_key_event(event):
         # tracking while that happens to avoid corrupting the buffer.
         return
 
+    _ai_warmup_soon()        # 1.0.38: you are typing - get the connection ready (cheap, rate-limited)
     name = (event.name or "").lower()
 
     # Ignore any key that is part of any of the three hotkey combos
@@ -2542,76 +2612,18 @@ def _run_translation(sentence: str, direction: str = "ar-en",
 
 
 # -------------------------------------------------------------------
-# Fallback engine (see _fallback_engine above): if the primary engine
-# fails for a given sentence, we retry that SAME sentence once with
-# the chosen fallback engine, without ever changing the saved primary
-# engine setting.
-# -------------------------------------------------------------------
-def _parse_fallback_engine(value: str):
-    """
-    '_fallback_engine' -> (engine_id, custom_provider_name_or_None).
-    "none"/""            -> (None, None)
-    "custom:ProviderName" -> ("custom", "ProviderName")
-    "google" (etc.)       -> ("google", None)
-    """
-    value = (value or "none").strip()
-    if not value or value == "none":
-        return None, None
-    if value.startswith("custom:"):
-        return "custom", value.split(":", 1)[1]
-    return value, None
-
-
-def _fallback_engine_display_name(value: str = None) -> str:
-    """Human-friendly label for a stored fallback-engine value."""
-    engine, provider = _parse_fallback_engine(value if value is not None else _fallback_engine)
-    if engine is None:
-        return "None"
-    if engine == "custom":
-        return f"custom ({provider})" if provider else "custom"
-    return engine
-
-
-def _translate_with_fallback(sentence: str, direction: str = "ar-en"):
-    """
-    Try the primary engine first. If it fails AND a fallback engine is
-    configured (and is actually different from the primary), retry the
-    SAME sentence once with the fallback engine.
-
-    Returns (translated_text, fallback_info) where fallback_info is
-    None if the primary engine succeeded, or (primary_exc,
-    fallback_display_name) if the fallback engine had to be used.
-
-    Raises the primary exception if the primary engine fails and there
-    is no usable fallback, or if the fallback ALSO fails (so the
-    reported problem still reflects the primary/saved engine).
-    """
+def _translate_cached(sentence: str, direction: str = "ar-en") -> str:
+    """The remembered translation if there is one, otherwise ask the engine (and remember it).
+    1.0.38: no fallback engine any more - a failure is reported right away."""
     cache_key = _cache_key(sentence, direction)
     cached = _cache_lookup(cache_key)
     if cached is not None:
         safe_print("[INFO] Using the remembered (cached) translation - no engine call made.")
-        return cached, None
-    try:
-        result = _run_translation(sentence, direction)
+        return cached
+    result = _run_translation(sentence, direction)
+    if result:
         _cache_store(cache_key, result)
-        return result, None
-    except Exception as primary_exc:
-        fb_engine, fb_provider = _parse_fallback_engine(_fallback_engine)
-        if fb_engine is None:
-            raise
-        is_same_as_primary = (
-            fb_engine == _translate_engine and
-            (fb_engine != "custom" or fb_provider == _custom_provider_selected)
-        )
-        if is_same_as_primary:
-            raise
-        try:
-            result = _run_translation(sentence, direction, engine=fb_engine, custom_provider=fb_provider)
-        except Exception:
-            # Fallback failed too - report the ORIGINAL (primary) failure,
-            # since the primary engine is what's saved in Settings.
-            raise primary_exc
-        return result, (primary_exc, _fallback_engine_display_name())
+    return result
 
 
 def _translate_selection(sentence: str, previous_clipboard):
@@ -2628,7 +2640,7 @@ def _translate_selection(sentence: str, previous_clipboard):
     _remember_job("selection", sentence, direction)
     _working_show()
     try:
-        translated_text, fallback_info = _translate_with_fallback(sentence, direction)
+        translated_text = _translate_cached(sentence, direction)
     except Exception as e:
         safe_print(f"[ERROR] Translation failed: {e}")
         _report_problem("Translation failed (selected text)", exc=e)
@@ -2655,7 +2667,6 @@ def _translate_selection(sentence: str, previous_clipboard):
 
     safe_print(f"[OK] Replaced selection with: {translated_text}")
     globals()["_last_replace_ok"] = True
-    _report_fallback_if_used("Selection translated", fallback_info)
     _report_success("Selection translated", translated_text)
 
 
@@ -2674,7 +2685,7 @@ def _translate_selection_auto_direction(sentence: str, previous_clipboard):
     _remember_job("select", sentence, direction)
     _working_show()
     try:
-        translated_text, fallback_info = _translate_with_fallback(sentence, direction)
+        translated_text = _translate_cached(sentence, direction)
     except Exception as e:
         safe_print(f"[ERROR] Select-translate failed: {e}")
         _report_problem("Select-translate failed", exc=e)
@@ -2700,7 +2711,6 @@ def _translate_selection_auto_direction(sentence: str, previous_clipboard):
     _restore_clipboard(previous_clipboard)
 
     safe_print(f"[OK] Select-translate replaced selection with: {translated_text}")
-    _report_fallback_if_used("Select-translate", fallback_info)
     _report_success("Select-translate", translated_text)
 
 
@@ -2766,25 +2776,6 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
     safe_print(f"[INFO] Captured sentence ({len(arabic_sentence)} chars): {arabic_sentence!r}")
     _append_log_to_file("INFO", "Captured sentence", f"{len(arabic_sentence)} chars, app={app_name or '?'}", "")
     _working_show()
-    try:
-        translated_text, fallback_info = _translate_with_fallback(arabic_sentence, direction)
-    except Exception as e:
-        safe_print(f"[ERROR] Translation failed: {e}")
-        _report_problem("Translation failed (typed text)", exc=e)
-        return
-
-    if not translated_text:
-        safe_print("[WARNING] No translated text was returned.")
-        _report_problem(
-            "Empty translation",
-            cause=f"The '{_translate_engine}' engine answered, but returned no text - "
-                  f"what you typed was left untouched.",
-            quick_fix="Press 'Quick fix' to try again, or switch engine in Settings.",
-            action=ACTION_RETRY,
-        )
-        return
-
-    _working_set_text("جاري الكتابة")  # translation is ready - now erasing/typing
 
     # Typing speed can differ per program (e.g. 'safe' in BlueStacks).
     app_lower = (app_name or "").lower()
@@ -2793,44 +2784,106 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
     if is_emulator and app_lower not in _app_speed_rules:
         speed_profile = "safe"          # emulators always get the slow, reliable typing
     key_delay = TYPING_SPEED_PRESETS[speed_profile]
+    mode = _erase_mode
     if DEBUG_MODE:
-        safe_print(f"[DEBUG] target app={app_name!r} speed={speed_profile} delay={key_delay}")
+        safe_print(f"[DEBUG] target app={app_name!r} speed={speed_profile} delay={key_delay} erase={mode}")
 
-    # 1.0.30: Android emulators (MEmu, BlueStacks...) ignore a synthetic Ctrl+A
-    # and drop fast Backspaces, which left Arabic letters behind. For them we
-    # always erase with plain Backspaces: slower, plus a few extra ones (the
-    # chat box is empty at that point, so extra Backspaces change nothing).
-    if is_emulator or speed_profile == "safe":
-        emu_delay = max(key_delay, EMULATOR_BACKSPACE_DELAY)
-        for _ in range(len(arabic_sentence) + EMULATOR_EXTRA_BACKSPACES):
-            keyboard.send(_KEYS_BACKSPACE)
-            time.sleep(emu_delay)
-        time.sleep(0.1)
-    elif _guard_clear_field and app_lower in _guard_apps:
-        # Option: select the whole input box and delete it (never leaves a letter behind).
-        keyboard.send(_KEYS_CTRL_A)
-        time.sleep(max(key_delay, 0.06))
-        keyboard.send(_KEYS_BACKSPACE)
-        time.sleep(max(key_delay, 0.06))
-    else:
-        delete_count = len(arabic_sentence)
-        for _ in range(delete_count):
-            keyboard.send(_KEYS_BACKSPACE)
-            time.sleep(key_delay)
+    # 1.0.38: ask the engine and erase the Arabic AT THE SAME TIME (the erasing no longer waits for
+    # the network). If the translation then fails, the Arabic is put back, so nothing is lost.
+    result = {}
 
-    # Long translations are pasted in one go (faster and safer than typing
-    # every key) - except in 'safe' mode, which exists for apps that dislike
-    # fast synthetic input, and when the clipboard holds a non-text item.
-    pasted = False
-    if speed_profile != "safe" and _paste_threshold > 0 and len(translated_text) > _paste_threshold:
-        pasted = _paste_text_via_clipboard(translated_text)
-    if not pasted:
-        keyboard.write(translated_text, delay=key_delay)
+    def _ask():
+        try:
+            result["text"] = _translate_cached(arabic_sentence, direction)
+        except Exception as e:
+            result["error"] = e
+
+    worker = threading.Thread(target=_ask, daemon=True)
+    worker.start()
+    _erase_text(arabic_sentence, mode, is_emulator, key_delay)
+    worker.join()
+
+    translated_text = result.get("text")
+    if "error" in result or not translated_text:
+        _put_text(arabic_sentence, mode, is_emulator, key_delay, speed_profile)   # give the Arabic back
+        if "error" in result:
+            safe_print(f"[ERROR] Translation failed: {result['error']}")
+            _report_problem("Translation failed (typed text)", exc=result["error"])
+        else:
+            safe_print("[WARNING] No translated text was returned.")
+            _report_problem(
+                "Empty translation",
+                cause=f"The '{_translate_engine}' engine answered, but returned no text - "
+                      f"what you typed was put back.",
+                quick_fix="Press 'Quick fix' to try again, or switch engine in Settings.",
+                action=ACTION_RETRY,
+            )
+        return
+
+    _working_set_text("جاري الكتابة")
+    _put_text(translated_text, mode, is_emulator, key_delay, speed_profile)
 
     safe_print(f"[OK] Replaced with: {translated_text}")
     _last_replace_ok = True
-    _report_fallback_if_used("Typed text translated", fallback_info)
     _report_success("Typed text translated", translated_text)
+
+
+def _wait_modifiers_released(limit: float = 0.5):
+    """1.0.38: the erasing now starts right when the hotkey (e.g. ALT+1) is pressed - while the finger is
+    often still on ALT. ALT+Ctrl+Backspace is ignored by emulators (and ALT+Backspace = Undo in many
+    programs), so wait until ALT / Ctrl / Shift are up (at most 'limit' seconds)."""
+    end = time.monotonic() + limit
+    while time.monotonic() < end:
+        try:
+            if not any(keyboard.is_pressed(k) for k in ("alt", "ctrl", "shift")):
+                return
+        except Exception:
+            return
+        time.sleep(0.01)
+
+
+def _erase_text(text: str, mode: str, is_emulator: bool, key_delay: float):
+    """Erase 'text', which was just typed in the focused box, with the chosen method."""
+    _wait_modifiers_released()
+    slow = max(key_delay, EMULATOR_BACKSPACE_DELAY) if is_emulator else key_delay
+    if is_emulator:
+        mode = "char"        # 1.0.38: emulators drop/ignore Ctrl+Backspace and Ctrl+A - only plain Backspace is sure
+    if mode == "fast":
+        # Select the whole box and delete it (also removes an @mention or anything else in it).
+        keyboard.send(_KEYS_CTRL_A)
+        time.sleep(0.08 if is_emulator else 0.05)
+        keyboard.send(_KEYS_BACKSPACE)
+        time.sleep(0.08 if is_emulator else 0.03)
+    elif mode == "word":
+        # One Ctrl+Backspace per space-separated word that was typed. Never more: an extra one
+        # would eat an @mention that the game put before the text.
+        for _ in range(len(text.split())):
+            keyboard.send(_KEYS_CTRL_BACKSPACE)
+            time.sleep(max(slow, 0.02))
+        time.sleep(0.05)
+    else:
+        # The old way: exactly one Backspace per typed character (slow in emulators, never extra).
+        for _ in range(len(text) + (EMULATOR_EXTRA_BACKSPACES if is_emulator else 0)):
+            keyboard.send(_KEYS_BACKSPACE)
+            time.sleep(slow)
+        time.sleep(0.1 if is_emulator else 0.02)
+
+
+def _put_text(text: str, mode: str, is_emulator: bool, key_delay: float, speed_profile: str = "normal"):
+    """Put 'text' at the cursor: pasted in one go, except in the old 'حرف حرف' mode (typed)."""
+    if mode == "char" and not is_emulator:
+        pasted = False
+        if speed_profile != "safe" and _paste_threshold > 0 and len(text) > _paste_threshold:
+            pasted = _paste_text_via_clipboard(text, emulator=is_emulator)
+        if not pasted:
+            keyboard.write(text, delay=key_delay)
+        return
+    _paste_failed_reason[0] = ""
+    if not _paste_text_via_clipboard(text, emulator=is_emulator):   # e.g. an image on the clipboard: type it
+        reason = _paste_failed_reason[0] or "مش معروف"
+        safe_print(f"[WARNING] Paste failed ({reason}) - typing the text key by key instead.")
+        _append_log_to_file("WARN", "Paste failed - typed instead", reason, "")
+        keyboard.write(text, delay=key_delay)
 
 
 def _handle_trigger(typed_sentence: str):
@@ -2940,11 +2993,18 @@ def _popup_watcher_loop():
     while not _popup_watcher_stop_event.is_set():
         time.sleep(0.15)
         if _busy or not _enabled:
-            continue  # our own clipboard use (e.g. the F9 replace flow) - ignore
+            # Our own clipboard use (replacing text, Ctrl+C of a selection): note where the clipboard
+            # is NOW, so these changes are not picked up as a "copy" once we are done.
+            current = _get_clipboard_sequence()
+            if current is not None:
+                last_seq = current
+            continue
         seq = _get_clipboard_sequence()
         if seq is None or seq == last_seq:
             continue
         last_seq = seq
+        if seq in _own_clipboard_seqs:
+            continue  # the program changed it (e.g. put your old clipboard back) - not a copy of yours
 
         text = _get_clipboard_text()
         if not text or not text.strip():
@@ -2963,7 +3023,7 @@ def _auto_translate_and_popup(english_text: str):
         direction = "auto-ar"
         _remember_job("popup", english_text, direction)
         try:
-            translated_text, fallback_info = _translate_with_fallback(english_text, direction=direction)
+            translated_text = _translate_cached(english_text, direction=direction)
         except Exception as e:
             safe_print(f"[ERROR] Translation failed: {e}")
             _report_problem("Auto-popup translation failed", exc=e)
@@ -2977,7 +3037,6 @@ def _auto_translate_and_popup(english_text: str):
             )
             return
         safe_print(f"[OK] Auto popup translation: {translated_text}")
-        _report_fallback_if_used("Auto-popup translation", fallback_info)
         _report_success("Auto-popup translation", translated_text)
         _show_translation_popup(translated_text)
     finally:
@@ -3102,11 +3161,21 @@ _AI_ARABIC_STYLE = (
     "(rally, R4, R5, VIP, server, event), and keep every number, name and nickname exactly."
 )
 
+# 1.0.38: the same, in Modern Standard Arabic (فصحى) - chosen with the "Arabic" dropdown.
+_AI_ARABIC_STYLE_FUSHA = (
+    "Write the Arabic as clear, simple Modern Standard Arabic (العربية الفصحى) - easy everyday "
+    "fusha, not old-fashioned or bookish. Convey the real MEANING and intent, not a word-by-word "
+    "translation. Turn slang, abbreviations and gamer shorthand into what they mean (e.g. "
+    "ngl = بصراحة, wsg = ما الأخبار؟, omw = أنا في الطريق, idk = لا أعرف, tbh = بصراحة, "
+    "gg = لعب رائع, brb = سأعود حالًا). Keep game terms people already say in English as they are "
+    "(rally, R4, R5, VIP, server, event), and keep every number, name and nickname exactly."
+)
+
 
 def _build_ai_prompt(sentence: str, from_name: str, to_name: str) -> str:
     """The USER message shared by every AI engine (the rules live in _AI_SYSTEM_PROMPT)."""
     if to_name == "Arabic":
-        tone = _AI_ARABIC_STYLE                      # 1.0.28: tones never apply to Arabic
+        tone = _AI_ARABIC_STYLE_FUSHA if _arabic_style == "fusha" else _AI_ARABIC_STYLE
     else:
         tone = TONE_PRESETS.get(_translation_tone, TONE_PRESETS[DEFAULT_TONE])
         if to_name != "English":
@@ -3143,6 +3212,64 @@ def _clean_ai_output(text: str) -> str:
     return t
 
 
+# ---- 1.0.38: keep ONE connection to Gemini / Claude open and reuse it ----
+# Before, every translation built a new client = a new connection (handshake + encryption setup)
+# before the text was even sent. Now the client is made once per API key and reused, and the
+# connection is opened ahead of time ("warm-up") when you start typing after a pause.
+_ai_clients = {}
+_ai_clients_lock = threading.Lock()
+_ai_last_contact = [0.0]
+AI_WARMUP_IDLE_SECONDS = 45
+
+
+def _claude_client():
+    key = ("claude", _claude_api_key)
+    with _ai_clients_lock:
+        client = _ai_clients.get(key)
+        if client is None:
+            client = Anthropic(api_key=_claude_api_key, timeout=TRANSLATION_TIMEOUT_SECONDS)
+            _ai_clients[key] = client
+    return client
+
+
+def _gemini_client():
+    key = ("gemini", _gemini_api_key)
+    with _ai_clients_lock:
+        client = _ai_clients.get(key)
+        if client is None:
+            client = genai.Client(api_key=_gemini_api_key)
+            _ai_clients[key] = client
+    return client
+
+
+def _ai_warmup_soon(force: bool = False):
+    """Open the connection in the background (a free 'model info' request), at most once per
+    AI_WARMUP_IDLE_SECONDS, so the next translation does not pay for it. Errors are ignored."""
+    engine = _translate_engine
+    if engine == "gemini":
+        ready = _GEMINI_AVAILABLE and bool(_gemini_api_key)
+    elif engine == "claude":
+        ready = _ANTHROPIC_AVAILABLE and bool(_claude_api_key)
+    else:
+        return
+    now = time.monotonic()
+    if not ready or (not force and now - _ai_last_contact[0] < AI_WARMUP_IDLE_SECONDS):
+        return
+    _ai_last_contact[0] = now
+
+    def run():
+        try:
+            if engine == "gemini":
+                _gemini_client().models.get(model=GEMINI_MODEL)
+            else:
+                _claude_client().models.retrieve(CLAUDE_MODEL)
+        except Exception as e:
+            if DEBUG_MODE:
+                safe_print(f"[DEBUG] warm-up ({engine}) failed: {type(e).__name__}: {e}")
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 def _translate_via_claude(sentence: str, from_lang: str = "ar", to_lang: str = "en") -> str:
     """
     Translate 'sentence' from 'from_lang' to 'to_lang' using the
@@ -3158,7 +3285,8 @@ def _translate_via_claude(sentence: str, from_lang: str = "ar", to_lang: str = "
     from_name = _LANG_NAMES.get(from_lang, from_lang)
     to_name = _LANG_NAMES.get(to_lang, to_lang)
 
-    client = Anthropic(api_key=_claude_api_key, timeout=TRANSLATION_TIMEOUT_SECONDS)
+    client = _claude_client()
+    _ai_last_contact[0] = time.monotonic()
     response = client.messages.create(
         model=CLAUDE_MODEL,
         max_tokens=_estimate_max_tokens(sentence),
@@ -3188,7 +3316,8 @@ def _translate_via_gemini(sentence: str, from_lang: str = "ar", to_lang: str = "
     from_name = _LANG_NAMES.get(from_lang, from_lang)
     to_name = _LANG_NAMES.get(to_lang, to_lang)
 
-    client = genai.Client(api_key=_gemini_api_key)
+    client = _gemini_client()
+    _ai_last_contact[0] = time.monotonic()
     try:
         config = genai_types.GenerateContentConfig(
             system_instruction=_AI_SYSTEM_PROMPT, temperature=0.2)
@@ -3708,17 +3837,6 @@ SETTINGS_HELP = {
         "ده منفصل تمامًا عن الطريقة القديمة (تكتب ثم تدوس F3) - الاتنين "
         "شغالين جنب بعض من غير ما يأثروا على بعض."
     ),
-    "fallback": (
-        "Fallback engine - محرك احتياطي",
-        "لو المحرك الأساسي فشل في ترجمة معينة، البرنامج بيجرب فورًا نفس "
-        "الجملة بالمحرك الاحتياطي ده، مرة واحدة بس.\n\n"
-        "المحرك الأساسي المحفوظ فوق (Translation engine) مبيتغيّرش أبدًا "
-        "بسبب ده - الترجمة الجاية هتفضل تبدأ بيه هو تاني.\n\n"
-        "لو الاتنين فشلوا، هتوصلك رسالة توضح سبب فشل المحرك الأساسي "
-        "عادي. ولو الاحتياطي نجح، هتوصلك رسالة توضح إن المحرك الأساسي "
-        "فشل وليه، وإن النتيجة جت من الاحتياطي.\n\n"
-        "اختار 'None' لو مش عايز أي محرك احتياطي."
-    ),
     "speed": (
         "Typing speed - سرعة كتابة الترجمة",
         "بتحدد المدة بين كل حرف والتاني وهو بيكتب الترجمة:\n\n"
@@ -3728,6 +3846,25 @@ SETTINGS_HELP = {
         "أو MSI App Player لأنها بتبلع الحروف السريعة وتطلع الكلام ناقص أو "
         "مبعثر.\n\n"
         "لو لاحظت إن في حروف بتضيع من الترجمة، نزّل السرعة خطوة."
+    ),
+    "arabic_style": (
+        "العربي - فصحى ولا عامية",
+        "لما البرنامج يترجم لعربي (نافذة الترجمة ALT+2، أو نص إنجليزي محدد)، يكتبه إزاي:\n\n"
+        "• عامية مصرية — زي ما صاحبك بيشرحلك الرسالة.\n"
+        "• عربي فصحى — فصحى بسيطة وواضحة.\n\n"
+        "بيشتغل مع Gemini و Claude والمحرك المخصص. المحركات المجانية (google وغيرها) "
+        "بتطلّع فصحى دايمًا."
+    ),
+    "erase_mode": (
+        "المسح واللصق",
+        "بعد ما الترجمة تجهز، البرنامج بيمسح العربي اللي كتبته ويحط الترجمة مكانه:\n\n"
+        "• بالكلمة — يمسح كلمة كلمة (Ctrl+Backspace) ويلصق الترجمة مرة واحدة. سريع "
+        "ومش بيمسح المنشن (@اسم).\n"
+        "• سريعة — يحدد الخانة كلها ويمسحها (Ctrl+A) ويلصق. الأسرع، بس بيمسح أي حاجة "
+        "في الخانة زي المنشن، وبعض المحاكيات مبتقبلهاش.\n"
+        "• حرف حرف — الطريقة القديمة: يمسح حرف حرف ويكتب الترجمة حرف حرف. بطيئة بس مضمونة.\n\n"
+        "في المحاكيات (BlueStacks و MEmu وغيرهم): المسح دايمًا حرف حرف لأنه الوحيد المضمون هناك، "
+        "والترجمة بتتلصق مرة واحدة. المسح بيحصل وانت مستني الترجمة."
     ),
     "target_language": (
         "Target language - لغة الترجمة",
@@ -4107,8 +4244,8 @@ def _open_settings_window():
              font=("Segoe UI", 8), fg="gray").pack(anchor="w", padx=30)
     clear_row = _setting_row(game_tab, "guard_clear", padding)
     guard_clear_var = tk.BooleanVar(value=_guard_clear_field)
-    tk.Checkbutton(clear_row, text="قبل كتابة الترجمة امسح خانة الكتابة كلها (Ctrl+A)",
-                   variable=guard_clear_var, font=("Segoe UI", 10)).pack(side="left", anchor="w")
+    tk.Label(clear_row, text="طريقة مسح العربي ولصق الترجمة: من «المسح واللصق» في الشاشة الرئيسية",
+             font=("Segoe UI", 9), fg="gray").pack(side="left", anchor="w")
     apps_row = _setting_row(game_tab, "guard_apps", padding)
     tk.Label(apps_row, text="في البرامج دي:", font=("Segoe UI", 10, "bold")).pack(side="left", anchor="w")
     guard_app_vars = {}
@@ -4313,10 +4450,6 @@ def _open_settings_window():
         elif not names:
             custom_provider_var.set("")
         provider_summary_label.config(text=_provider_summary_text())
-        try:
-            _refresh_fallback_combo()
-        except NameError:
-            pass  # not built yet on the very first call
 
     def _open_provider_editor(mode: str):
         original_name = custom_provider_var.get().strip() if mode == "edit" else ""
@@ -4566,52 +4699,6 @@ def _open_settings_window():
     engine_var.trace_add("write", _render_engine_key_panel)
     _render_engine_key_panel()
 
-    # ---- Fallback engine ----
-    # Lists every built-in engine PLUS every saved custom provider by
-    # its own name (not just generic "custom"), so the fallback can
-    # point at one specific provider even when several are saved.
-    tk.Frame(engine_tab, height=1, bg="#ddd").pack(fill="x", padx=15, pady=(6, 4))
-    fallback_row = _setting_row(engine_tab, "fallback", padding)
-    tk.Label(
-        fallback_row, text="Fallback engine (tried once if the primary engine fails):",
-        font=("Arial", 11), wraplength=350, justify="left"
-    ).pack(side="left", anchor="w")
-    fallback_var = tk.StringVar(value=_fallback_engine_display_name(_fallback_engine))
-    fallback_combo = ttk.Combobox(
-        engine_tab, textvariable=fallback_var, state="readonly", font=("Arial", 11)
-    )
-    fallback_combo.pack(fill="x", padx=15)
-    tk.Label(
-        engine_tab,
-        text="(the saved PRIMARY engine above never changes because of this - the "
-             "next translation still starts with it. The failure reason and which "
-             "engine actually answered are shown in the notification.)",
-        font=("Arial", 8), fg="gray", wraplength=390, justify="left"
-    ).pack(anchor="w", padx=15, pady=(2, 6))
-
-    def _fallback_choices():
-        choices = ["None"] + [e for e in ENGINE_PRESETS if e != "custom"]
-        choices += [f"custom ({name})" for name in local_custom_providers.keys()]
-        return choices
-
-    def _fallback_value_to_stored(display: str) -> str:
-        """Reverse of _fallback_engine_display_name(): UI label -> stored value."""
-        display = (display or "None").strip()
-        if display == "None":
-            return "none"
-        if display.startswith("custom (") and display.endswith(")"):
-            return f"custom:{display[len('custom ('):-1]}"
-        return display
-
-    def _refresh_fallback_combo():
-        current_display = fallback_var.get()
-        choices = _fallback_choices()
-        fallback_combo["values"] = choices
-        if current_display not in choices:
-            fallback_var.set("None")
-
-    _refresh_fallback_combo()
-
     # ======================= EXTRAS TAB =======================
     _note = {"font": ("Arial", 8), "fg": "gray", "justify": "left", "wraplength": 390}
 
@@ -4723,7 +4810,7 @@ def _open_settings_window():
     def on_apply():
         global _translate_engine, _claude_api_key, _gemini_api_key, _deepl_api_key
         global _custom_providers, _custom_provider_selected, _typing_speed_profile, _key_delay
-        global _fallback_engine, _target_language
+        global _target_language
         global _translation_tone, _cache_enabled, _indicator_enabled, _working_sound
         global _paste_threshold, _app_speed_rules, _usage_alert_level
         new_hotkey = hotkey_var.get().strip().lower()
@@ -4859,10 +4946,7 @@ def _open_settings_window():
             _custom_provider_selected = new_custom_provider_selected
             _save_config(custom_provider_selected=new_custom_provider_selected)
 
-        new_fallback_engine = _fallback_value_to_stored(fallback_var.get())
-        if new_fallback_engine != _fallback_engine:
-            _fallback_engine = new_fallback_engine
-            _save_config(fallback_engine=new_fallback_engine)
+
 
         if _translate_engine == "claude" and not _claude_api_key:
             messagebox.showwarning(
@@ -4905,7 +4989,7 @@ def _open_settings_window():
         _usage_alert_level = 0
         _refresh_usage(force=True)  # engine/key may have changed: re-read usage
         _log_event("INFO", "Settings applied",
-                   f"Engine: {_engine_display_name()}, fallback: {_fallback_engine_display_name()}, "
+                   f"Engine: {_engine_display_name()}, "
                    f"trigger: {_trigger_key.upper()}, popup: {_popup_trigger_key.upper()}, "
                    f"select: {_select_trigger_key.upper()}, speed: {_typing_speed_profile}, "
                    f"target language: {TARGET_LANGUAGE_CODE_TO_NAME.get(_target_language, _target_language)}", "")
@@ -5330,6 +5414,10 @@ def _sync_quick_controls():
         _quick_vars["language"].set(TARGET_LANGUAGE_CODE_TO_NAME.get(_target_language, _target_language))
         _quick_combos["speed"]["values"] = list(TYPING_SPEED_PRESETS.keys())
         _quick_vars["speed"].set(_typing_speed_profile)
+        _quick_combos["arabic_style"]["values"] = list(ARABIC_STYLES.values())
+        _quick_vars["arabic_style"].set(ARABIC_STYLES[_arabic_style])
+        _quick_combos["erase_mode"]["values"] = list(ERASE_MODES.values())
+        _quick_vars["erase_mode"].set(ERASE_MODES[_erase_mode])
     except tk.TclError:
         pass
 
@@ -5351,6 +5439,7 @@ def _apply_engine_choice(choice: str):
     _save_config(translate_engine=new_engine, custom_provider_selected=new_provider)
     _usage_alert_level = 0
     _refresh_usage(force=True)  # the usage meter belongs to the engine/provider
+    _ai_warmup_soon(force=True)
     problem = _engine_setup_problem()
     if problem:
         _report_warning("Engine needs setup", problem,
@@ -5417,6 +5506,36 @@ def _on_quick_control_changed(name: str):
         _apply_language_choice(value)
     elif name == "speed":
         _apply_speed_choice(value)
+    elif name == "arabic_style":
+        _apply_arabic_style(ARABIC_STYLE_BY_LABEL.get(value, ""))
+    elif name == "erase_mode":
+        _apply_erase_mode(ERASE_MODE_BY_LABEL.get(value, ""))
+
+
+def _apply_arabic_style(style: str):
+    global _arabic_style
+    if style in ARABIC_STYLES and style != _arabic_style:
+        _arabic_style = style
+        _save_config(arabic_style=style)
+        _log_event("INFO", "Arabic style changed", f"Arabic: {ARABIC_STYLES[style]}", "")
+        if _translate_engine not in ("claude", "gemini", "custom", "deepl"):
+            _report_warning("Arabic style", "الاختيار ده بيشتغل مع Gemini و Claude والمحرك المخصص بس.",
+                            f"المحرك الحالي ({_translate_engine}) بيترجم لعربي فصحى دايمًا.", ACTION_NONE)
+    _refresh_main_window()
+    try:
+        if _tray_icon is not None:
+            _tray_icon.update_menu()
+    except Exception:
+        pass
+
+
+def _apply_erase_mode(mode: str):
+    global _erase_mode
+    if mode in ERASE_MODES and mode != _erase_mode:
+        _erase_mode = mode
+        _save_config(erase_mode=mode)
+        _log_event("INFO", "Erase mode changed", f"المسح واللصق: {ERASE_MODES[mode]}", "")
+    _refresh_main_window()
 
 
 _guard_button = None
@@ -5451,18 +5570,206 @@ def _tray_is_guard(item):
     return _guard_enabled
 
 
-def _poll_target_window(root):
-    """Once a second, show whether the last program you worked in is recognised as an emulator."""
+# ---- 1.0.38: the open emulator windows, shown as cards in the main window ----
+EMULATOR_KIND_NAMES = {
+    "hd-player.exe": "BlueStacks", "dnplayer.exe": "LDPlayer", "memu.exe": "MEmu", "memuplay.exe": "MEmu",
+    "nox.exe": "Nox", "mumuplayer.exe": "MuMu", "mumunxmain.exe": "MuMu",
+}
+_emu_cards_frame = None
+_enum_classify_cache = {}       # hwnd -> (time, is_emulator, identity); re-read every 5 seconds
+_emu_cards_state = {"key": None, "last_hwnd": None, "icons": {}}
+
+
+def _emulator_kind_name(ident: dict) -> str:
+    exe = (ident.get("exe") or "").lower()
+    if exe in EMULATOR_KIND_NAMES:
+        return EMULATOR_KIND_NAMES[exe]
+    path = (ident.get("path") or "").lower()
+    for hint, name in (("bluestacks", "BlueStacks"), ("msi app player", "MSI App Player"), ("ldplayer", "LDPlayer"),
+                       ("memu", "MEmu"), ("mumu", "MuMu"), ("nox", "Nox"), ("gameloop", "GameLoop")):
+        if hint in path:
+            return name
+    return exe.replace(".exe", "") or "محاكي"
+
+
+def _list_emulator_windows() -> list:
+    """Every open top-level emulator window: [(hwnd, identity)], in screen order."""
+    if not _IS_WINDOWS:
+        return []
+    found = []
     try:
-        if _IS_WINDOWS and _window_visible and _target_info_var is not None:
-            is_emu, why, ident = _classify_emulator_window()
-            if ident.get("pid") and ident["pid"] != os.getpid():
-                title = (ident.get("title") or "")[:32]
-                if is_emu:
-                    _last_target_text[0] = f"آخر نافذة: {title} ({ident['exe']})  ✔ محاكي - {why}"
+        enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        own_pid = os.getpid()
+        now = time.time()
+        if len(_enum_classify_cache) > 400:
+            _enum_classify_cache.clear()
+
+        def callback(hwnd, _lparam):
+            try:
+                if not _user32.IsWindowVisible(hwnd) or _user32.GetWindow(hwnd, 4):   # 4 = GW_OWNER
+                    return True
+                if _user32.GetWindowLongW(hwnd, -20) & 0x80:                        # WS_EX_TOOLWINDOW
+                    return True
+                if _user32.GetWindowTextLengthW(hwnd) <= 0:
+                    return True
+                cached = _enum_classify_cache.get(int(hwnd))
+                if cached and now - cached[0] < 5:
+                    is_emu, ident = cached[1], cached[2]
                 else:
-                    _last_target_text[0] = f"آخر نافذة: {title} ({ident['exe']})  ✖ مش محاكي"
-            _target_info_var.set(_last_target_text[0])
+                    is_emu, _why, ident = _classify_emulator_window(hwnd)
+                    _enum_classify_cache[int(hwnd)] = (now, is_emu, ident)
+                if is_emu and ident.get("pid") and ident["pid"] != own_pid:
+                    found.append((int(hwnd), ident))
+            except Exception:
+                pass
+            return True
+
+        proc = enum_proc_type(callback)
+        _user32.EnumWindows(ctypes.cast(proc, ctypes.c_void_p), 0)
+    except Exception:
+        pass
+    unique, seen = [], set()
+    for hwnd, ident in found:              # one card per (program, window name)
+        key = (ident.get("pid"), ident.get("title"))
+        if key not in seen:
+            seen.add(key)
+            unique.append((hwnd, ident))
+    return unique
+
+
+def _window_icon_image(hwnd: int, size: int = 22):
+    """The window's own icon (e.g. the BlueStacks logo) as a Tk image, or None."""
+    if not _IS_WINDOWS:
+        return None
+    try:
+        from PIL import ImageTk
+        user32 = ctypes.WinDLL("user32")
+        gdi32 = ctypes.WinDLL("gdi32")
+        user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                                               wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+        user32.SendMessageTimeoutW.restype = ctypes.c_size_t
+        get_class_long = getattr(user32, "GetClassLongPtrW", None) or user32.GetClassLongW
+        get_class_long.argtypes = [wintypes.HWND, ctypes.c_int]
+        get_class_long.restype = ctypes.c_size_t
+        user32.DrawIconEx.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.HANDLE, ctypes.c_int,
+                                      ctypes.c_int, wintypes.UINT, wintypes.HANDLE, wintypes.UINT]
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.CreateDIBSection.argtypes = [wintypes.HDC, ctypes.c_void_p, wintypes.UINT,
+                                           ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD]
+        gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+
+        icon = 0
+        for which in (1, 2, 0):                     # ICON_BIG, ICON_SMALL2, ICON_SMALL
+            result = ctypes.c_size_t(0)
+            if user32.SendMessageTimeoutW(hwnd, 0x7F, which, 0, 0x0002, 200, ctypes.byref(result)) and result.value:
+                icon = result.value
+                break
+        if not icon:
+            icon = get_class_long(hwnd, -14) or get_class_long(hwnd, -34)   # GCL_HICON / GCL_HICONSM
+        if not icon:
+            return None
+
+        draw = 32
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [("biSize", wintypes.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long),
+                        ("biPlanes", wintypes.WORD), ("biBitCount", wintypes.WORD),
+                        ("biCompression", wintypes.DWORD), ("biSizeImage", wintypes.DWORD),
+                        ("biXPelsPerMeter", ctypes.c_long), ("biYPelsPerMeter", ctypes.c_long),
+                        ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+        header = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), draw, -draw, 1, 32, 0, 0, 0, 0, 0, 0)
+        screen = user32.GetDC(None)
+        mem = gdi32.CreateCompatibleDC(screen)
+        bits = ctypes.c_void_p()
+        bitmap = gdi32.CreateDIBSection(mem, ctypes.byref(header), 0, ctypes.byref(bits), None, 0)
+        try:
+            old = gdi32.SelectObject(mem, bitmap)
+            user32.DrawIconEx(mem, 0, 0, icon, draw, draw, 0, None, 0x0003)   # DI_NORMAL
+            raw = ctypes.string_at(bits, draw * draw * 4)
+            gdi32.SelectObject(mem, old)
+        finally:
+            gdi32.DeleteObject(bitmap)
+            gdi32.DeleteDC(mem)
+            user32.ReleaseDC(None, screen)
+        image = Image.frombuffer("RGBA", (draw, draw), raw, "raw", "BGRA", 0, 1)
+        if max(image.getchannel("A").getdata()) == 0:          # old icon without transparency info
+            image.putalpha(255)
+        return ImageTk.PhotoImage(image.resize((size, size), Image.LANCZOS))
+    except Exception:
+        return None
+
+
+def _render_emulator_cards(windows: list, last_hwnd):
+    frame = _emu_cards_frame
+    if frame is None:
+        return
+    for child in frame.winfo_children():
+        child.destroy()
+    if not windows:
+        tk.Label(frame, text="●  مفيش محاكي مفتوح", font=("Segoe UI", 9), fg="gray",
+                 anchor="w").pack(side="top", fill="x")
+        _theme_apply_to(frame)
+        return
+    icons = _emu_cards_state["icons"]
+    for hwnd, ident in windows:
+        is_last = hwnd == last_hwnd
+        card = tk.Frame(frame, highlightthickness=1,
+                        highlightbackground="#2ea043" if is_last else "#5a5f66",
+                        highlightcolor="#2ea043" if is_last else "#5a5f66")
+        card.pack(side="top", fill="x", pady=(0, 3))
+        icon = icons.get(hwnd)
+        if icon is None:
+            icon = _window_icon_image(hwnd)
+            icons[hwnd] = icon if icon is not None else False
+        if icon:
+            tk.Label(card, image=icon).pack(side="left", padx=(6, 6), pady=3)
+        else:
+            tk.Label(card, text="▣", font=("Segoe UI", 12)).pack(side="left", padx=(6, 6), pady=3)
+        tk.Label(card, text=(ident.get("title") or "?")[:24], font=("Segoe UI", 10, "bold"),
+                 anchor="w").pack(side="left")
+        tk.Label(card, text=_emulator_kind_name(ident), font=("Segoe UI", 8), fg="gray").pack(
+            side="left", padx=(6, 0))
+        status = tk.Label(card, text="●  متصل" + ("  ·  آخر واحد" if is_last else ""),
+                          font=("Segoe UI", 8, "bold"), fg="#2ea043")
+        _theme_skip.add(str(status))
+        status.pack(side="right", padx=(0, 8))
+    _theme_apply_to(frame)
+    for card in frame.winfo_children():          # the theme recolours borders: put the green one back
+        try:
+            if str(card.cget("highlightcolor")) == "#2ea043":
+                card.config(highlightbackground="#2ea043")
+        except tk.TclError:
+            pass
+
+
+def _poll_target_window(root):
+    """Once a second: refresh the cards of the open emulator windows (logo, name, connected)."""
+    try:
+        if _IS_WINDOWS and _window_visible and _emu_cards_frame is not None:
+            is_emu, _why, ident = _classify_emulator_window()
+            if is_emu and ident.get("pid") and ident["pid"] != os.getpid():
+                _emu_cards_state["last_hwnd"] = int(_user32.GetForegroundWindow() or 0)
+            windows = _list_emulator_windows()
+            open_hwnds = {h for h, _ident in windows}
+            last = _emu_cards_state["last_hwnd"]
+            if last not in open_hwnds:
+                last = windows[0][0] if len(windows) == 1 else None
+            key = (tuple((h, i.get("title")) for h, i in windows), last, _theme_name)
+            if key != _emu_cards_state["key"]:
+                _emu_cards_state["key"] = key
+                for h in list(_emu_cards_state["icons"]):
+                    if h not in open_hwnds:
+                        _emu_cards_state["icons"].pop(h, None)
+                _render_emulator_cards(windows, last)
     except Exception:
         pass
     try:
@@ -5839,8 +6146,10 @@ def _build_main_window(root):
     _style_button(emu_pick_button, "primary", font=("Segoe UI", 9, "bold"))
     emu_pick_button.pack(side="right", ipady=3, ipadx=6)
     _new_tag(target_frame, "emu_pick_main", [emu_pick_button], side="right", padx=(0, 6))
-    tk.Label(target_frame, textvariable=_target_info_var, font=("Segoe UI", 9), fg="gray",
-             anchor="w", justify="left", wraplength=390).pack(side="left", fill="x", expand=True)
+    # 1.0.38: one small card per open emulator window (logo, name, "connected"), instead of a text line.
+    global _emu_cards_frame
+    _emu_cards_frame = tk.Frame(target_frame)
+    _emu_cards_frame.pack(side="left", fill="x", expand=True)
 
     # ---- Quick controls: the things you change often, applied instantly ----
     quick = tk.Frame(root)
@@ -5852,6 +6161,8 @@ def _build_main_window(root):
         ("tone", "Tone", "tone"),
         ("language", "Target language", "target_language"),
         ("speed", "Typing speed", "speed"),
+        ("arabic_style", "العربي (لما تترجم لعربي)", "arabic_style"),
+        ("erase_mode", "المسح واللصق", "erase_mode"),
     ]
     for index, (name, label_text, help_key) in enumerate(specs):
         column = index % 2
@@ -5866,6 +6177,8 @@ def _build_main_window(root):
         combo = ttk.Combobox(cell, textvariable=var, state="readonly", font=("Segoe UI", 9))
         combo.pack(fill="x")
         combo.bind("<<ComboboxSelected>>", lambda e, n=name: _on_quick_control_changed(n))
+        if name in ("arabic_style", "erase_mode"):
+            _new_tag(top, name, [combo], side="left", padx=(6, 0))
         _quick_vars[name] = var
         _quick_combos[name] = combo
 
@@ -6167,6 +6480,14 @@ def _tray_tone_items():
                          checked=(lambda item, t=tone: _translation_tone == t),
                          radio=True)
         for tone in TONE_ORDER
+    ]
+
+
+def _tray_arabic_style_items():
+    return [
+        pystray.MenuItem(label, (lambda key: (lambda icon, item: _ui_call(_apply_arabic_style, key)))(key),
+                         checked=(lambda item, k=key: _arabic_style == k), radio=True)
+        for key, label in ARABIC_STYLES.items()
     ]
 
 
@@ -9071,6 +9392,14 @@ def _ensure_counter_shortcut():
 # Keep the newest version first. Plain Egyptian Arabic for the players.
 # =========================================================================
 WHATS_NEW = [
+    ("1.0.38", [
+        "🇪🇬 «العربي»: لما تترجم لعربي اختار عامية مصرية أو عربي فصحى (مع Gemini و Claude والمحرك المخصص).",
+        "⚡ «المسح واللصق»: الترجمة بتتلصق مرة واحدة بدل الكتابة حرف حرف. في البرامج العادية العربي بيتمسح كلمة كلمة (أو مرة واحدة)، وفي المحاكي حرف حرف.",
+        "⚡ المسح بيحصل وانت مستني الترجمة، ولو الترجمة فشلت العربي بيرجع مكانه.",
+        "⚡ الاتصال بـ Gemini و Claude بيفضل مفتوح، وبيتجهز أول ما تبدأ تكتب.",
+        "🖥️ الشاشة الرئيسية بتعرض كل محاكي مفتوح: اللوجو بتاعه واسم النسخة (زي S65) و«● متصل»، والإطار الأخضر على آخر واحد اشتغلت عليه.",
+        "🗑️ المحرك الاحتياطي اتشال.",
+    ]),
     ("1.0.37", [
         "🛠️ ترجمة Gemini اتصلحت: كانت بتقف بسبب فولدر فاضي جوه البرنامج بيلخبط مكتبة مساعدة.",
     ]),
@@ -9556,6 +9885,7 @@ def _build_tray_icon():
         pystray.MenuItem("Block Arabic sending - منع إرسال العربي", _toggle_guard, checked=_tray_is_guard),
         pystray.MenuItem("Engine", pystray.Menu(_tray_engine_items)),
         pystray.MenuItem("Tone", pystray.Menu(_tray_tone_items)),
+        pystray.MenuItem("Arabic - العربي", pystray.Menu(_tray_arabic_style_items)),
         pystray.MenuItem("Dark mode", _tray_toggle_theme, checked=_tray_is_dark),
         pystray.MenuItem("Auto EN -> AR popup (on copy)", _tray_toggle_popup_auto_mode, checked=_tray_is_popup_auto_mode),
         pystray.MenuItem("Start with Windows", _tray_toggle_startup, checked=_tray_is_startup_enabled),
@@ -10326,6 +10656,8 @@ def main():
                 action=ACTION_SETTINGS,
                 counts_as_failure=False,
             )
+
+    _ai_warmup_soon(force=True)   # 1.0.38: open the Gemini/Claude connection while the program starts
 
     try:
         _root.mainloop()  # Blocks here until Exit (or the tray's Exit item)
