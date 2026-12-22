@@ -1,5 +1,5 @@
 {
-  "version": "1.0.39",
-  "url": "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/setup/YallaTeam_Setup_v1.0.39.exe",
-  "notes": "شكل جديد أبسط، عربي أو English، نوت الرسايل بالتاريخ والوقت، ترجمة أسرع في المحاكي، مربع ترجمة تقدر تحركه، وتصليح أخطاء"
+  "version": "1.0.40",
+  "url": "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/setup/YallaTeam_Setup_v1.0.40.exe",
+  "notes": "ترجمة أسرع: لو موديل اتأخر التاني يرد مكانه، تصليح مسح الرسالة لما تزود عليها كلام، تصليح ALT+Tab، تقرير السرعة، وزرار تقارن بيه الموديلات"
 }
