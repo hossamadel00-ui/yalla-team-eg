@@ -62,6 +62,7 @@ import threading
 import ctypes
 import webbrowser
 import traceback
+import http.client
 import urllib.request
 import urllib.error
 from datetime import datetime
@@ -264,7 +265,7 @@ COUNTER_APP_USER_MODEL_ID = "YallaTeamEG.WorkCounter"   # must match the install
 #   {"version": "1.0.1", "url": "https://github.com/.../YallaTeam_Setup.exe",
 #    "notes": "optional: what is new"}
 # ---------------------------------------------------------------------
-APP_VERSION = "1.0.39"
+APP_VERSION = "1.0.40"
 UPDATE_INFO_URL = "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 10
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60
@@ -304,7 +305,12 @@ HOTKEY_PRESETS = [
 # _translate_via_custom_ai() below.
 ENGINE_PRESETS = ["google", "bing", "claude", "gemini", "deepl", "custom"]
 CLAUDE_MODEL = "claude-haiku-4-5-20251001"  # cheapest current model, plenty for translation
-GEMINI_MODEL = "gemini-3.5-flash-lite"  # current GA model, fast & cheap, available to new API keys
+# 1.0.40: the two Gemini models; Settings chooses which one is the main one, the other is its stand-in.
+# (3.1 was as good and much faster in the user's comparison; Google may switch it off from May 2027.)
+GEMINI_MODELS = {
+    "gemini-3.1-flash-lite": "Gemini 3.1 Flash-Lite",
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite",
+}
 
 # ---------------------------------------------------------------------
 # Target language: the "other side" of the Arabic <-> X pair used by
@@ -851,6 +857,8 @@ NEW_FEATURES = {            # feature id -> the version that added it
     "emulator_erase_speed": "1.0.39",
     "pretranslate": "1.0.39",
     "popup_box": "1.0.39",
+    "speed_report": "1.0.40",
+    "race": "1.0.40",
 }
 
 
@@ -1321,6 +1329,9 @@ _hotkey_handle = None       # Handle returned by keyboard.add_hotkey, for remova
 _tray_icon = None           # pystray.Icon instance, set in main()
 _claude_api_key = _saved_config.get("claude_api_key", "")
 _gemini_api_key = _saved_config.get("gemini_api_key", "")
+_gemini_main = _saved_config.get("gemini_main")
+if _gemini_main not in GEMINI_MODELS:
+    _gemini_main = "gemini-3.1-flash-lite"
 _deepl_api_key = _saved_config.get("deepl_api_key", "")
 
 # ---- "custom" engine: any OpenAI-compatible AI provider ----
@@ -1718,7 +1729,10 @@ def _paste_text_via_clipboard(text: str, emulator: bool = False, prepared: dict 
     wait = (EMULATOR_PASTE_WAIT if emulator else 0.05) - (time.monotonic() - prepared["at"])
     if wait > 0:
         time.sleep(wait)
+    _wait_modifiers_released(10)                    # ALT + Ctrl+V would paste nothing
     keyboard.send(_KEYS_CTRL_V)
+    if _speed_job:
+        _speed_job["pasted"] = time.monotonic()
     _paste_pending.update(text=None, previous=None)
     if previous is None:
         return True
@@ -1755,7 +1769,7 @@ def _cache_key(sentence: str, direction: str):
     elif _translate_engine == "claude":
         engine_id = f"claude:{CLAUDE_MODEL}"
     elif _translate_engine == "gemini":
-        engine_id = f"gemini:{GEMINI_MODEL}"
+        engine_id = f"gemini:{_gemini_main}"
     else:
         engine_id = _translate_engine
     return (sentence, direction, engine_id, _translation_tone,
@@ -2350,13 +2364,14 @@ def _report_warning(where: str, cause: str, quick_fix: str, action=ACTION_NONE):
     _log_event("WARN", where, cause, quick_fix)
 
 
-def _report_success(where: str, detail: str = "", waited: float = None):
+def _report_success(where: str, detail: str = "", waited: float = None, times: str = None):
     """Clears the failure streak and reports a successful operation.
-    'waited' = seconds spent waiting for the engine (shown next to the translation)."""
+    'waited' = seconds spent waiting for the engine; 'times' = the total and the slowest part from
+    _speed_end (either is shown next to the translation)."""
     global _consecutive_failures
     _consecutive_failures = 0
     _set_quick_fix(ACTION_NONE)  # something just worked -> nothing left to fix
-    _log_event("OK", where, detail, "" if waited is None else f"waited {waited:.1f} s")
+    _log_event("OK", where, detail, times or ("" if waited is None else f"waited {waited:.1f} s"))
     _refresh_usage()  # at most once a minute
 
 
@@ -2745,9 +2760,36 @@ _hotkey_last = {}
 HOTKEY_REPEAT_SECONDS = 0.6
 
 
+def _hotkey_is_false_alarm() -> bool:
+    """1.0.40: the keyboard library only knows a key was released if Windows tells it, and sometimes Windows
+    does not (another program running as admin, the lock screen...). It then thinks '1' is still down for
+    hours, and ALT+Tab looks like ALT+1. A key pressed over a second ago that Windows says is up is such a
+    leftover: forget it, and ignore this shortcut."""
+    if not _IS_WINDOWS:
+        return False
+    try:
+        stuck = []
+        with keyboard._pressed_events_lock:
+            for code, event in list(keyboard._pressed_events.items()):
+                if time.time() - event.time < 1.0:
+                    continue                       # just pressed (or repeating): real
+                vk = -code if code < 0 else _user32.MapVirtualKeyW(code, 1)
+                if vk and not _user32.GetAsyncKeyState(vk) & 0x8000:
+                    stuck.append(code)
+            for code in stuck:
+                keyboard._pressed_events.pop(code, None)
+        if stuck:
+            safe_print("[INFO] Shortcut ignored: a key was only believed to be down.")
+        return bool(stuck)
+    except Exception:
+        return False
+
+
 def _hotkey_is_repeat(which: str) -> bool:
     """1.0.39: Windows repeats a key that is held down, so ALT+1 held a little too long used to start
     several translations on top of each other (and ALT+2 switched itself on and off)."""
+    if _hotkey_is_false_alarm():
+        return True
     now = time.monotonic()
     last = _hotkey_last.get(which, -10.0)
     _hotkey_last[which] = now
@@ -2855,8 +2897,189 @@ def _run_translation_inner(sentence: str, direction: str = "ar-en",
         )
 
 
+# ---- 1.0.40: the race - when the main Gemini is late, other models get the same sentence ----
+# Main Gemini -> after 0.8 s the other Gemini -> 0.7 s later Qwen on Groq (if there is a key).
+RACE_GAPS = (0.8, 0.7)
+GROQ_MODEL = "qwen/qwen3.8-27b"
+RACE_MODELS = dict(GEMINI_MODELS, groq="Qwen 3.8 (Groq)")      # id: name shown in Settings and in the log
+_race_enabled = bool(_saved_config.get("race", True))
+_groq_backup = bool(_saved_config.get("groq_backup", True))
+_groq_api_key = str(_saved_config.get("groq_api_key", "") or "")
+_race_blocked = {}                   # model: until when it is left alone (limit reached, error, switched off)
+_groq_connection = []                # one open connection, reused
+_groq_lock = threading.Lock()
+
+
+def _gemini_other(main: str = "") -> str:
+    return next(m for m in GEMINI_MODELS if m != (main or _gemini_main))
+
+
+def _race_chain() -> list:
+    """The models that may translate, in order. Only used with the Gemini engine."""
+    if not _race_enabled:
+        return [_gemini_main]
+    return [_gemini_main, _gemini_other()] + (["groq"] if _groq_backup and _groq_api_key else [])
+
+
+def _model_is_gone(exc) -> bool:
+    """Did Google say this model does not exist (any more)?"""
+    text = str(exc).lower()
+    return "model" in text and ("404" in text or "not_found" in text or "no longer available" in text)
+
+
+def _race_block(model: str, exc):
+    """After an error: how long to leave 'model' alone."""
+    if _model_is_gone(exc):
+        seconds = 6 * 3600
+    elif _speed_error_kind(exc) == "limit":
+        seconds = 60
+    else:
+        seconds = 0 if model == _gemini_main else 15     # the main one is always asked again
+    if seconds:
+        _race_blocked[model] = time.monotonic() + seconds
+    safe_print(f"[INFO] {RACE_MODELS.get(model, model)} did not help: {type(exc).__name__}: {str(exc)[:150]}")
+
+
+def _translate_with_model(model: str, sentence: str, direction: str, groq_key: str = "") -> str:
+    from_lang, to_lang = direction.split("-", 1)
+    if model == "groq":
+        return _translate_via_groq(sentence, from_lang, to_lang, groq_key or _groq_api_key)
+    return _translate_via_gemini(sentence, from_lang, to_lang, model=model)
+
+
+def _translate_via_groq(sentence: str, from_lang: str, to_lang: str, api_key: str) -> str:
+    """Qwen 3.8 27B on Groq, with its thinking switched off and the connection kept open."""
+    body = json.dumps({
+        "model": GROQ_MODEL,
+        "messages": [{"role": "system", "content": _AI_SYSTEM_PROMPT},
+                     {"role": "user", "content": _build_ai_prompt(
+                         sentence, _LANG_NAMES.get(from_lang, from_lang), _LANG_NAMES.get(to_lang, to_lang))}],
+        "max_completion_tokens": _estimate_max_tokens(sentence),
+        "temperature": 0.2,
+        "reasoning_effort": "none",
+    }).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {api_key.strip()}",
+               "User-Agent": f"YallaTeam/{APP_VERSION}"}
+    info = getattr(_net_local, "info", None)
+    if info is None:
+        info = {}
+    info["tries"] = 1
+    with _groq_lock:
+        connection = _groq_connection.pop() if _groq_connection else None
+    reused = connection is not None
+    while True:
+        try:
+            if connection is None:
+                began = time.monotonic()
+                connection = http.client.HTTPSConnection("api.groq.com", timeout=TRANSLATION_TIMEOUT_SECONDS)
+                connection.connect()
+                info["connect"] = time.monotonic() - began
+            connection.request("POST", "/openai/v1/chat/completions", body=body, headers=headers)
+            response = connection.getresponse()
+            status, data, closing = response.status, response.read(), response.will_close
+            break
+        except (OSError, http.client.HTTPException) as e:
+            if connection is not None:
+                connection.close()
+            if not reused or isinstance(e, TimeoutError):
+                raise RuntimeError(f"Could not reach Groq: {type(e).__name__}: {e}") from e
+            connection, reused = None, False       # the kept connection had been closed: open a new one, once
+    with _groq_lock:
+        if closing or _groq_connection:
+            connection.close()
+        else:
+            _groq_connection.append(connection)
+    if status != 200:
+        if status == 429:
+            info["limited"] = True
+        raise RuntimeError(f"HTTP {status} from Groq: {data.decode('utf-8', 'replace')[:300]}")
+    payload = json.loads(data.decode("utf-8"))
+    info["server"] = float((payload.get("usage") or {}).get("total_time") or 0.0)
+    return _clean_ai_output(payload["choices"][0]["message"]["content"] or "")
+
+
+def _race_answer_ok(text: str, direction: str) -> bool:
+    """The second model must have really translated: not empty, no thinking, not still Arabic."""
+    if not text or not text.strip() or "<think" in text:
+        return False
+    if direction.split("-", 1)[1] in ("ar", "fa", "ur"):
+        return True
+    letters = [c for c in text if c.isalpha()]
+    return not letters or sum(bool(ARABIC_CHAR_PATTERN.match(c)) for c in letters) < 0.3 * len(letters)
+
+
+def _run_race(sentence: str, direction: str, chain: list) -> str:
+    """Ask the first model of 'chain'; the next one joins when its turn comes (RACE_GAPS), or at once if a
+    model failed. The first good answer wins. If nobody has one, the first model's error is raised."""
+    began = time.monotonic()
+    now_free = [m for m in chain if _race_blocked.get(m, 0) <= began] or chain[:1]
+    changed = threading.Condition()
+    results = {}                                   # model -> (text, error, info), in order of arrival
+
+    def run(model):
+        text, error = "", None
+        try:
+            text = _run_translation_once(sentence, direction, engine="gemini",
+                                         call=lambda: _translate_with_model(model, sentence, direction))
+            if not _race_answer_ok(text, direction) and (model != _gemini_main or not text):
+                raise RuntimeError("the answer was not a translation")
+        except Exception as e:
+            error = e
+            _race_block(model, e)
+        with changed:
+            results[model] = (text, error, dict(getattr(_answer_local, "info", None) or {}))
+            changed.notify_all()
+
+    def winner():
+        return next((m for m, r in results.items() if r[1] is None), "")
+
+    started = 0
+    deadline = began + TRANSLATION_TIMEOUT_SECONDS + 1
+    with changed:
+        while True:
+            threading.Thread(target=run, args=(now_free[started],), daemon=True).start()
+            started += 1
+            failed_before = len(results)
+            last = started == len(now_free)
+            wait = deadline - time.monotonic() if last else RACE_GAPS[min(started, len(RACE_GAPS)) - 1]
+            changed.wait_for(lambda: winner() or (len(results) == started if last else len(results) > failed_before),
+                             timeout=max(0.05, wait))
+            if winner() or last:
+                break
+        won = winner()
+        text, error, info = results.get(won or now_free[0]) or ("", None, {})
+    info["secs"] = time.monotonic() - began
+    if started > 1 or (won and won != chain[0]):
+        info["race"] = 1
+        if won and won != chain[0]:
+            info["won"] = won
+    _answer_local.info = info
+    if won:
+        return text
+    raise error or TimeoutError(f"Translation engine 'gemini' did not respond within {TRANSLATION_TIMEOUT_SECONDS} seconds.")
+
+
 def _run_translation(sentence: str, direction: str = "ar-en",
-                      engine: str = None, custom_provider: str = None) -> str:
+                     engine: str = None, custom_provider: str = None) -> str:
+    """Ask the chosen engine. With Gemini the other models stand behind it (see _run_race)."""
+    if engine is not None or _translate_engine != "gemini" or not _gemini_api_key:
+        return _run_translation_once(sentence, direction, engine, custom_provider)
+    chain = _race_chain()
+    if len(chain) > 1:
+        return _run_race(sentence, direction, chain)
+    # The race is off: only the main model - unless Google has switched that model off.
+    if _race_blocked.get(_gemini_main, 0) <= time.monotonic():
+        try:
+            return _run_translation_once(sentence, direction)
+        except Exception as e:
+            if not _model_is_gone(e):
+                raise
+            _race_block(_gemini_main, e)
+    return _run_race(sentence, direction, [_gemini_main, _gemini_other()])
+
+
+def _run_translation_once(sentence: str, direction: str = "ar-en",
+                          engine: str = None, custom_provider: str = None, call=None) -> str:
     """
     Same as _run_translation_inner(), but additionally guarantees the
     call can NEVER block the caller for longer than
@@ -2873,13 +3096,20 @@ def _run_translation(sentence: str, direction: str = "ar-en",
     the engine itself raised otherwise.
     """
     result_holder = {}
+    info = {}                              # 1.0.40: for the speed report
+    _answer_local.info = info
 
     def _worker():
+        _net_local.info = info
+        began = time.monotonic()
         try:
-            result_holder["value"] = _run_translation_inner(
+            result_holder["value"] = call() if call else _run_translation_inner(
                 sentence, direction, engine=engine, custom_provider=custom_provider)
         except Exception as e:
             result_holder["error"] = e
+        finally:
+            _net_local.info = None
+            info["secs"] = time.monotonic() - began
 
     worker_thread = threading.Thread(target=_worker, daemon=True)
     worker_thread.start()
@@ -2901,6 +3131,464 @@ def _run_translation(sentence: str, direction: str = "ar-en",
 
 
 # -------------------------------------------------------------------
+# ---- 1.0.40: the speed report - where the time of every translation goes ----
+# Only times, letter counts, the program's name and the engine/model are kept: never the text, never a key.
+SPEED_FILE_PATH = os.path.join(CONFIG_DIR, "speed_times.json")
+SPEED_KEEP = 100
+_speed_lock = threading.Lock()
+_speed_records = None                # loaded on first use
+_speed_job = {}                      # the replacement running now (there is only one at a time)
+_net_local = threading.local()       # .info = details of the engine call made in this thread
+_answer_local = threading.local()    # .info = where the last answer in this thread came from
+
+
+def _speed_begin(kind: str, chars: int = 0):
+    _speed_job.clear()
+    _speed_job.update(kind=kind, chars=chars, start=time.monotonic(), stages={})
+
+
+def _speed_add(stage: str, seconds: float):
+    stages = _speed_job.get("stages")
+    if stages is not None and seconds > 0:
+        stages[stage] = stages.get(stage, 0.0) + seconds
+
+
+def _speed_error_kind(exc) -> str:
+    text = f"{type(exc).__name__} {exc}".lower()
+    if any(w in text for w in ("429", "quota", "exhausted", "rate limit")):
+        return "limit"
+    if isinstance(exc, TimeoutError) or "timeout" in text or "timed out" in text:
+        return "timeout"
+    if any(w in text for w in ("503", "unavailable", "overloaded", "500")):
+        return "busy"
+    if any(w in text for w in ("connect", "getaddrinfo", "network", "ssl", "unreachable")):
+        return "network"
+    return "other"
+
+
+def _speed_model_name() -> str:
+    if _translate_engine == "gemini":
+        return _gemini_main
+    if _translate_engine == "claude":
+        return CLAUDE_MODEL
+    if _translate_engine == "custom":
+        return str((_custom_providers.get(_custom_provider_selected) or {}).get("model", ""))
+    return ""
+
+
+def _speed_end(app: str = "", emulator: bool = False, answer: dict = None, error: str = ""):
+    """Finish the running measurement and save it. Returns 'total|stage seconds' for the log, or None."""
+    job = dict(_speed_job)
+    _speed_job.clear()
+    if not job:
+        return None
+    total = (job.get("pasted") or time.monotonic()) - job["start"]
+    stages = {k: round(v, 3) for k, v in job["stages"].items()}
+    _speed_store({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "kind": job["kind"], "chars": job["chars"],
+                  "app": app or "", "emu": bool(emulator), "engine": _translate_engine, "model": _speed_model_name(),
+                  "total": round(total, 3), "stages": stages, "answer": answer or {}, "error": error})
+    won = "|by " + answer["won"] if answer and answer.get("won") else ""
+    if not stages:
+        return f"waited {total:.1f} s{won}"
+    slowest = max(stages, key=stages.get)
+    return f"waited {total:.1f} s|{slowest} {stages[slowest]:.1f}{won}"
+
+
+def _speed_load() -> list:
+    """(call with _speed_lock held)"""
+    global _speed_records
+    if _speed_records is None:
+        try:
+            with open(SPEED_FILE_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            _speed_records = [r for r in data if isinstance(r, dict) and isinstance(r.get("stages"), dict)
+                              and isinstance(r.get("total"), (int, float))][-SPEED_KEEP:]
+        except Exception:
+            _speed_records = []
+    return _speed_records
+
+
+def _speed_write():
+    try:
+        with _speed_lock:
+            text = json.dumps(_speed_load())
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            tmp = SPEED_FILE_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, SPEED_FILE_PATH)
+    except Exception as e:
+        safe_print(f"[INFO] The speed times were not saved: {type(e).__name__}")
+
+
+def _speed_store(record: dict):
+    with _speed_lock:
+        records = _speed_load()
+        records.append(record)
+        del records[:-SPEED_KEEP]
+    threading.Thread(target=_speed_write, daemon=True).start()
+
+
+def _speed_clear():
+    with _speed_lock:
+        del _speed_load()[:]
+    _speed_write()
+
+
+def _net_request_hook(request):
+    """Runs inside the HTTP library for each request: notes a new connection and the wait for the answer."""
+    info = getattr(_net_local, "info", None)
+    if info is None:
+        return
+    info["tries"] = info.get("tries", 0) + 1
+    begun = {}
+
+    def trace(name, _details):
+        now = time.monotonic()
+        step, _, state = name.rpartition(".")
+        if state == "started":
+            begun[step] = now
+        elif state == "complete" and step in begun:
+            took = now - begun[step]
+            if step.endswith(("connect_tcp", "start_tls")):
+                info["connect"] = info.get("connect", 0.0) + took
+            elif step.endswith("receive_response_headers"):
+                info["reply"] = info.get("reply", 0.0) + took
+
+    try:
+        request.extensions["trace"] = trace
+    except Exception:
+        pass
+
+
+def _net_response_hook(response):
+    info = getattr(_net_local, "info", None)
+    if info is None:
+        return
+    try:
+        if response.status_code == 429:
+            info["limited"] = True
+        # Google says how long its own server worked: "gfet4t7; dur=812"
+        found = re.search(r"dur=([\d.]+)", response.headers.get("server-timing", ""))
+        if found:
+            info["server"] = info.get("server", 0.0) + float(found.group(1)) / 1000
+    except Exception:
+        pass
+
+
+SPEED_STAGES = {
+    "keys": ("انتظار إنك تسيب ALT", "waiting for you to release ALT"),
+    "probe": ("فحص الكلام المتحدد", "checking for selected text"),
+    "erase": ("مسح العربي", "erasing the Arabic"),
+    "engine": ("انتظار الترجمة", "waiting for the translation"),
+    "paste": ("لصق الترجمة", "pasting the translation"),
+}
+
+
+def _speed_engine_cause(record: dict) -> str:
+    """Why the engine took its time, in one word: limit / retries / connect / thinking / server / network / reply."""
+    a = record.get("answer") or {}
+    took = a.get("secs") or 0
+    if a.get("limited") or record.get("error") == "limit":
+        return "limit"
+    if a.get("tries", 1) > 1:
+        return "retries"
+    if a.get("race"):
+        return "server"                            # Gemini was late, whoever answered in the end
+    if took and a.get("connect", 0) > 0.35 * took:
+        return "connect"
+    if a.get("thoughts", 0) >= 20:
+        return "thinking"
+    if took and a.get("server"):
+        return "server" if a["server"] > 0.5 * took else "network"
+    return "reply"
+
+
+def _speed_cause(record: dict) -> str:
+    stages = record["stages"]
+    if not stages:
+        return "engine:" + _speed_engine_cause(record)
+    slowest = max(stages, key=stages.get)
+    return "engine:" + _speed_engine_cause(record) if slowest == "engine" else slowest
+
+
+def _speed_cause_text(cause: str) -> tuple:
+    """(what is slow, what to do about it)"""
+    return {
+        "keys": (L(*SPEED_STAGES["keys"]), L("سيب ALT أسرع، أو اختار اختصار من غير ALT زي F3.",
+                                             "Release ALT sooner, or choose a key without ALT, e.g. F3.")),
+        "probe": (L(*SPEED_STAGES["probe"]), L("ده وقت ثابت في البرنامج: ابعت التقرير عشان نقلله.",
+                                               "A fixed time in the program: send the report so it can be cut.")),
+        "erase": (L(*SPEED_STAGES["erase"]), L("في المحاكي: اختار المسح السريع من الإعدادات ← المحاكي.",
+                                               "In an emulator: choose the fast erase in Settings > Emulator.")),
+        "paste": (L(*SPEED_STAGES["paste"]), L("ده وقت ثابت في البرنامج: ابعت التقرير عشان نقلله.",
+                                               "A fixed time in the program: send the report so it can be cut.")),
+        "engine:limit": (L("وصلت لحد الباقة المجانية", "the free plan's limit was reached"),
+                         L("اقفل الترجمة المسبقة، أو استنى دقيقة، أو استخدم محرك تاني.",
+                           "Turn translate-ahead off, wait a minute, or use another engine.")),
+        "engine:retries": (L("المحرك رفض وحاولنا تاني", "the engine refused and was asked again"),
+                           L("سيرفر المحرك زحمة: لو بيتكرر جرب محرك تاني.",
+                             "The engine's server is busy: if it keeps happening try another engine.")),
+        "engine:connect": (L("فتح الاتصال بالسيرفر", "opening the connection"),
+                           L("النت أو الـ VPN بطيء في فتح الاتصال.", "The internet or VPN is slow to open a connection.")),
+        "engine:thinking": (L("المحرك بيفكر قبل ما يرد", "the engine thinks before it answers"),
+                            L("نقلل التفكير من البرنامج: ابعت التقرير.", "The thinking can be cut in the program: send the report.")),
+        "engine:server": (L("سيرفر المحرك نفسه بطيء", "the engine's own server is slow"),
+                          L("موديل أسرع أو محرك تاني زي Groq.", "A faster model, or another engine such as Groq.")),
+        "engine:network": (L("النت بينك وبين السيرفر", "the network between you and the server"),
+                           L("جرب من غير VPN أو نت تاني.", "Try without a VPN, or another connection.")),
+        "engine:reply": (L("رد المحرك", "the engine's answer"),
+                         L("موديل أسرع أو محرك تاني زي Groq.", "A faster model, or another engine such as Groq.")),
+    }.get(cause, (cause, ""))
+
+
+def _speed_report_lines() -> list:
+    """The report as (style, text) lines; style is 'head', 'body' or 'dim'."""
+    with _speed_lock:
+        records = list(_speed_load())
+    done = [r for r in records if not r.get("error")]
+    typed = [r for r in done if r["kind"] != "popup"]
+    lines = []
+    if not records:
+        return [("body", L("لسه مفيش أرقام. ترجم كام جملة وارجع هنا.", "No numbers yet. Translate a few sentences and come back."))]
+
+    def mean(values):
+        values = list(values)
+        return sum(values) / len(values) if values else 0.0
+
+    def sec(value):
+        return L(f"{value:.2f} ث", f"{value:.2f} s")
+
+    for emulator, name in ((False, L("المتصفح والبرامج", "Browser and programs")), (True, L("المحاكي", "Emulator"))):
+        group = [r for r in typed if bool(r.get("emu")) == emulator]
+        if not group:
+            continue
+        lines.append(("head", f"{name}: {sec(mean(r['total'] for r in group))} " +
+                      L(f"في المتوسط (عدد الترجمات: {len(group)})", f"on average ({len(group)} translations)")))
+        for stage, names in SPEED_STAGES.items():
+            value = mean(r["stages"].get(stage, 0) for r in group)
+            if value >= 0.005:
+                lines.append(("body", f"{L(*names)}: {sec(value)}"))
+    asked = [r["answer"] for r in done if (r.get("answer") or {}).get("secs")]
+    if asked:
+        lines.append(("head", L("السيرفر", "The server") + f": {sec(mean(a['secs'] for a in asked))} " +
+                      L(f"في المتوسط (عدد الطلبات: {len(asked)})", f"on average ({len(asked)} requests)")))
+        server = [a["server"] for a in asked if a.get("server")]
+        if server:
+            lines.append(("body", L("شغل السيرفر نفسه", "the server's own work") + f": {sec(mean(server))}"))
+        new = [a["connect"] for a in asked if a.get("connect")]
+        lines.append(("body", L(f"فتح اتصال جديد: {len(new)} مرة", f"new connections: {len(new)}") +
+                      (f" ({sec(mean(new))})" if new else "")))
+        thoughts = mean(a.get("thoughts", 0) for a in asked)
+        lines.append(("body", L("تفكير قبل الرد", "thinking before the answer") + f": {thoughts:.0f} tokens"))
+        retries = sum(a.get("tries", 1) > 1 for a in asked)
+        if retries:
+            lines.append(("body", L(f"إعادة محاولة: {retries} مرة", f"asked again: {retries} times")))
+    ahead = sum((r.get("answer") or {}).get("src") == "ahead" for r in done)
+    cached = sum((r.get("answer") or {}).get("src") == "cache" for r in done)
+    lines.append(("body", L(f"ترجمة مسبقة اتستخدمت: {ahead} مرة · ترجمة محفوظة: {cached} مرة",
+                            f"translated ahead: {ahead} times · remembered: {cached} times")))
+    raced = [r["answer"] for r in done if (r.get("answer") or {}).get("race")]
+    if raced:
+        wins = {}
+        for a in raced:
+            if a.get("won"):
+                wins.setdefault(a["won"], []).append(a["secs"])
+        lines.append(("body", L(f"السباق اشتغل: {len(raced)} مرة · الأساسي سبق: {len(raced) - sum(map(len, wins.values()))}",
+                                f"the race ran: {len(raced)} times · the main model won: {len(raced) - sum(map(len, wins.values()))}")))
+        for model, times in wins.items():
+            lines.append(("body", L(f"{RACE_MODELS.get(model, model)} سبق: {len(times)} مرة، في {sec(mean(times))}",
+                                    f"{RACE_MODELS.get(model, model)} won: {len(times)} times, in {sec(mean(times))}")))
+    failed = {}
+    for r in records:
+        if r.get("error"):
+            failed[r["error"]] = failed.get(r["error"], 0) + 1
+    if failed:
+        names = {"limit": L("حد الباقة", "plan limit"), "timeout": L("السيرفر مردش", "no answer"),
+                 "busy": L("السيرفر زحمة", "server busy"), "network": L("النت", "network"),
+                 "keys": L("زرار فضل مضغوط", "a key stayed down"), "window": L("النافذة اتغيرت", "the window changed"),
+                 "other": L("سبب تاني", "other")}
+        lines.append(("body", L("مكملتش: ", "Not finished: ") +
+                      L("، ", ", ").join(f"{names.get(k, k)} {v}" for k, v in failed.items())))
+    if done:
+        causes = {}
+        for r in done:
+            if r["total"] >= 0.7:
+                cause = _speed_cause(r)
+                causes.setdefault(cause, []).append(r["total"])
+        if causes:
+            top = max(causes, key=lambda c: len(causes[c]))
+            what, fix = _speed_cause_text(top)
+            lines.append(("head", L("السبب الأكتر تكرارًا", "The most common cause") + f": {what} " +
+                          L(f"({len(causes[top])} من {sum(map(len, causes.values()))})",
+                            f"({len(causes[top])} of {sum(map(len, causes.values()))})")))
+            if fix:
+                lines.append(("body", L("الحل: ", "What to do: ") + fix))
+        else:
+            lines.append(("head", L("كله أسرع من 0.7 ثانية: مفيش حاجة بطيئة.", "Everything took under 0.7 s: nothing is slow.")))
+        lines.append(("head", L("أبطأ 5", "The slowest 5")))
+        for r in sorted(done, key=lambda r: -r["total"])[:5]:
+            where = L("مربع الترجمة", "translation box") if r["kind"] == "popup" else (r.get("app") or "?")
+            lines.append(("body", f"{sec(r['total'])} · {_speed_cause_text(_speed_cause(r))[0]} · {where} · " +
+                          L(f"{r['chars']} حرف", f"{r['chars']} letters")))
+    return lines
+
+
+def _speed_report_copy() -> str:
+    """What 'copy the report' puts on the clipboard: the summary + one compact line per translation."""
+    text = [f"{APP_NAME} v{APP_VERSION} | {_translate_engine} {_speed_model_name()} | "
+            f"ahead={'on' if _pretranslate_enabled else 'off'} | race={'>'.join(_race_chain()) if _race_enabled else 'off'}"]
+    text += [_unbidi(line) for _style, line in _speed_report_lines()]
+    text.append("---")
+    with _speed_lock:
+        records = list(_speed_load())
+    for r in records:
+        details = [f"{k}={v}" for k, v in r["stages"].items()]
+        details += [f"{k}={v}" for k, v in (r.get("answer") or {}).items()]
+        text.append(f"{r['at'][5:]} {r['kind']} {r.get('app', '')}{' EMU' if r.get('emu') else ''} {r.get('model') or r.get('engine')} "
+                    f"n={r['chars']} total={r['total']} {' '.join(details)}{' ERR=' + r['error'] if r.get('error') else ''}")
+    return "\n".join(text)
+
+
+_compare_window = None
+
+
+def _open_model_compare(groq_key: str = ""):
+    """Settings > Translation > compare: one sentence, every model's translation and its time."""
+    global _compare_window
+    if _compare_window is not None and _compare_window.winfo_exists():
+        _compare_window.destroy()
+    pal = _THEMES[_theme_name]
+    win = _compare_window = tk.Toplevel(_root)
+    win.title(_unbidi(L("قارن الموديلات", "Compare the models")))
+    win.configure(bg=pal["bg"])
+    win.attributes("-topmost", True)
+    win.resizable(False, False)
+    models = [(m, RACE_MODELS[m] + (" " + L("(الأساسي)", "(main)") if m == _gemini_main else ""))
+              for m in (_gemini_main, _gemini_other(), "groq")]
+    tk.Label(win, text=L("اكتب جملة عربي زي اللي بتكتبها في اللعبة:", "Type an Arabic sentence like the ones you send:"),
+             font=("Segoe UI", 10, "bold"), bg=pal["bg"], fg=pal["fg"]).pack(anchor=START_ANCHOR, padx=20, pady=(14, 4))
+    entry = tk.Entry(win, font=("Segoe UI", 11), width=52, justify="right")
+    entry.pack(fill="x", padx=20, ipady=4)
+    button = tk.Button(win, text=L("قارن", "Compare"))
+    _style_button(button, "primary", font=("Segoe UI", 10, "bold"))
+    button.pack(fill="x", padx=20, pady=(8, 4), ipady=3)
+    cells = {}
+    for model, name in models:
+        tk.Label(win, text=_bidi(name), font=("Segoe UI", 9, "bold"), bg=pal["bg"], fg=pal["fg"]).pack(
+            anchor=START_ANCHOR, padx=20, pady=(10, 0))
+        took = tk.Label(win, text="", font=("Segoe UI", 8), bg=pal["bg"], fg=pal["fg"])
+        took.pack(anchor=START_ANCHOR, padx=20)
+        answer = tk.Label(win, text="—", font=("Segoe UI", 10), bg=pal["bg"], fg=pal["fg"], justify="left",
+                          wraplength=430, anchor="w")
+        answer.pack(fill="x", padx=20)
+        cells[model] = (took, answer)
+    tk.Label(win, text=L("كل مقارنة بتستهلك طلب واحد من كل موديل.", "Each comparison uses one request of every model."),
+             font=("Segoe UI", 8), bg=pal["bg"], fg="gray").pack(anchor=START_ANCHOR, padx=20, pady=(12, 12))
+    run_number, waiting = [0], set()
+
+    def show(number, model, text, seconds):
+        if number != run_number[0] or not win.winfo_exists():
+            return
+        waiting.discard(model)
+        took, answer = cells[model]
+        took.config(text=L(f"{seconds:.1f} ث", f"{seconds:.1f} s") if seconds else "")
+        answer.config(text=text)
+        if not waiting:
+            button.config(state="normal")
+
+    def ask(number, model, sentence, direction):
+        began = time.monotonic()
+        try:
+            text = _run_translation_once(sentence, direction, engine="gemini",
+                                         call=lambda: _translate_with_model(model, sentence, direction, groq_key))
+            seconds = time.monotonic() - began
+        except Exception as e:
+            seconds = 0
+            text = {"limit": L("وصل لحد الباقة المجانية", "The free limit was reached"),
+                    "timeout": L("مردش", "No answer"), "busy": L("السيرفر زحمة", "The server is busy"),
+                    "network": L("مشكلة في النت", "Network problem")}.get(
+                        _speed_error_kind(e), L("مشتغلش: ", "Did not work: ") + str(e)[:120])
+        _ui_call(show, number, model, text or "—", seconds)
+
+    def compare(event=None):
+        sentence = entry.get().strip()
+        if not sentence or waiting:
+            return
+        run_number[0] += 1
+        button.config(state="disabled")
+        waiting.update(m for m, _n in models)
+        for model, _name in models:
+            cells[model][0].config(text="")
+            cells[model][1].config(text="...")
+        for model, _name in models:
+            if model == "groq" and not (groq_key or _groq_api_key):
+                show(run_number[0], model, L("محتاج مفتاح Groq مجاني: حطه في الإعدادات.", "Needs a free Groq key: add it in Settings."), 0)
+            elif model != "groq" and not _gemini_api_key:
+                show(run_number[0], model, L("محتاج مفتاح Gemini.", "Needs a Gemini key."), 0)
+            else:
+                threading.Thread(target=ask, args=(run_number[0], model, sentence, f"ar-{_target_language}"),
+                                 daemon=True).start()
+
+    button.config(command=compare)
+    entry.bind("<Return>", compare)
+    win.update_idletasks()
+    win.geometry(f"+{(win.winfo_screenwidth() - win.winfo_reqwidth()) // 2}+{max(10, (win.winfo_screenheight() - win.winfo_reqheight()) // 2 - 60)}")
+    win.lift()
+    entry.focus_force()
+
+
+_speed_window = None
+
+
+def _open_speed_report(parent=None):
+    """Settings > Advanced > the speed report."""
+    global _speed_window
+    if _speed_window is not None and _speed_window.winfo_exists():
+        _speed_window.destroy()
+    pal = _THEMES[_theme_name]
+    win = _speed_window = tk.Toplevel(_root)
+    win.title(_unbidi(L("تقرير السرعة", "Speed report")))
+    win.configure(bg=pal["bg"])
+    win.attributes("-topmost", True)
+    win.resizable(False, False)
+    body = tk.Frame(win, bg=pal["bg"])
+
+    def fill():
+        for child in body.winfo_children():
+            child.destroy()
+        for style, text in _speed_report_lines():
+            font = ("Segoe UI", 10, "bold") if style == "head" else ("Segoe UI", 9)
+            tk.Label(body, text=_wrap(text, font, 440), font=font, bg=pal["bg"], fg=pal["fg"], justify=START,
+                     anchor=START_ANCHOR).pack(fill="x", pady=(8, 0) if style == "head" else (1, 0))
+
+    def copy():
+        if _set_clipboard_text(_speed_report_copy()):
+            copy_button.config(text=L("اتنسخ ✓", "Copied ✓"))
+            win.after(1500, lambda: copy_button.winfo_exists() and copy_button.config(text=L("انسخ التقرير", "Copy the report")))
+
+    def clear():
+        _speed_clear()
+        fill()
+
+    buttons = tk.Frame(win, bg=pal["bg"])
+    buttons.pack(side="bottom", fill="x", padx=18, pady=14)
+    copy_button = tk.Button(buttons, text=L("انسخ التقرير", "Copy the report"), command=copy)
+    clear_button = tk.Button(buttons, text=L("امسح الأرقام", "Clear the numbers"), command=clear)
+    close_button = tk.Button(buttons, text=L("اقفل", "Close"), command=win.destroy)
+    for button, role in ((copy_button, "primary"), (clear_button, "neutral"), (close_button, "neutral")):
+        _style_button(button, role, font=("Segoe UI", 9, "bold"))
+        button.pack(side=START, padx=4, ipady=3, ipadx=4)
+    body.pack(fill="both", expand=True, padx=20, pady=(8, 0))
+    tk.Frame(body, width=440, bg=pal["bg"]).pack()
+    fill()
+    win.update_idletasks()
+    x = (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2
+    y = max(10, (win.winfo_screenheight() - win.winfo_reqheight()) // 2 - 20)
+    win.geometry(f"+{x}+{y}")
+    win.lift()
+
+
 # ---- 1.0.39: translate ahead - start while you are still in the chat box, before the key is pressed ----
 # When you stop typing Arabic for a moment in an emulator, the sentence is translated in the background.
 # Pressing the key then takes that answer (or waits only for the rest of it). Gemini only.
@@ -2914,8 +3602,10 @@ _typed_change_at = [0.0]             # when the tracked sentence last changed
 _ahead_blocked_until = [0.0]
 
 
-def _translate_ahead(sentence: str, direction: str):
-    """Background: translate 'sentence' and keep the answer for _translate_cached. Never raises or reports."""
+def _translate_ahead(sentence: str, direction: str, pressed: bool = False):
+    """Background: translate 'sentence' and keep the answer for _translate_cached. Never raises or reports.
+    pressed = the key WAS pressed (1.0.40): start now while ALT is still down; an error is kept too, so
+    _translate_cached reports it instead of asking a second time."""
     key = _cache_key(sentence, direction)
     now = time.monotonic()
     with _ahead_lock:
@@ -2923,20 +3613,25 @@ def _translate_ahead(sentence: str, direction: str):
             _ahead_jobs.pop(old, None)
         if key in _ahead_jobs:
             return
-        job = _ahead_jobs[key] = {"done": threading.Event(), "text": None, "at": now}
+        job = _ahead_jobs[key] = {"done": threading.Event(), "text": None, "at": now,
+                                 "pressed": pressed, "error": None, "info": {}}
 
     def run():
         try:
-            job["text"] = _run_translation(sentence, direction) or None
+            try:
+                job["text"] = _run_translation(sentence, direction) or None
+            finally:
+                job["info"] = getattr(_answer_local, "info", None) or {}
             if job["text"]:
                 _cache_store(key, job["text"])
         except Exception as e:
+            job["error"] = e
             text = str(e).lower()
             limited = any(word in text for word in ("429", "quota", "exhausted", "rate"))
             _ahead_blocked_until[0] = time.monotonic() + (60 if limited else 10)
             safe_print(f"[INFO] Translate-ahead skipped: {type(e).__name__}")
         finally:
-            if not job["text"]:
+            if not job["text"] and not pressed:
                 with _ahead_lock:
                     _ahead_jobs.pop(key, None)
             job["done"].set()
@@ -2974,7 +3669,9 @@ def _translate_cached(sentence: str, direction: str = "ar-en") -> str:
     sentence = sentence.strip()
     cache_key = _cache_key(sentence, direction)
     cached = _cache_lookup(cache_key)
+    _answer_local.info = {}
     if cached is not None:
+        _answer_local.info = {"src": "cache"}
         safe_print("[INFO] Using the remembered (cached) translation - no engine call made.")
         return cached
     with _ahead_lock:
@@ -2982,12 +3679,25 @@ def _translate_cached(sentence: str, direction: str = "ar-en") -> str:
     if job is not None and time.monotonic() - job["at"] <= PRETRANSLATE_KEEP:
         job["done"].wait(TRANSLATION_TIMEOUT_SECONDS)
         if job["text"]:
-            safe_print("[INFO] Using the translation that was started while you were typing.")
+            if not job.get("pressed"):
+                safe_print("[INFO] Using the translation that was started while you were typing.")
+            _answer_local.info = dict(job.get("info") or {}, src="direct" if job.get("pressed") else "ahead")
             return job["text"]
+        if job.get("pressed") and job.get("error") is not None:
+            _answer_local.info = dict(job.get("info") or {}, src="direct")
+            raise job["error"]
     result = _run_translation(sentence, direction)
+    if isinstance(getattr(_answer_local, "info", None), dict):
+        _answer_local.info["src"] = "direct"
     if result:
         _cache_store(cache_key, result)
     return result
+
+
+def _speed_answer() -> dict:
+    """Where the last _translate_cached answer in this thread came from, ready to be saved."""
+    info = dict(getattr(_answer_local, "info", None) or {})
+    return {k: round(v, 3) if isinstance(v, float) else v for k, v in info.items()}
 
 
 def _paste_over_selection(text: str, previous_clipboard):
@@ -3015,8 +3725,11 @@ def _translate_selection(sentence: str, previous_clipboard):
         asked = time.monotonic()
         translated_text = _translate_cached(sentence, direction)
         waited = time.monotonic() - asked
+        answer = _speed_answer()
+        _speed_add("engine", waited)
     except Exception as e:
         safe_print(f"[ERROR] Translation failed: {e}")
+        _speed_end(_get_foreground_process_name(), _foreground_is_emulator(), _speed_answer(), _speed_error_kind(e))
         _report_problem("Translation failed (selected text)", exc=e)
         _restore_clipboard(previous_clipboard)
         return
@@ -3033,13 +3746,16 @@ def _translate_selection(sentence: str, previous_clipboard):
         _restore_clipboard(previous_clipboard)
         return
 
+    pasting = time.monotonic()
     _paste_over_selection(translated_text, previous_clipboard)
+    _speed_add("paste", _speed_job.get("pasted", pasting) - pasting)
+    times = _speed_end(_get_foreground_process_name(), _foreground_is_emulator(), answer)
 
     safe_print(f"[OK] Replaced selection with: {translated_text}")
     if _foreground_is_emulator():
         _share_translation(_foreground_hwnd(), sentence, translated_text)
     globals()["_last_replace_ok"] = True
-    _report_success("Selection translated", translated_text, waited)
+    _report_success("Selection translated", translated_text, waited, times)
 
 
 def _translate_selection_auto_direction(sentence: str, previous_clipboard):
@@ -3060,8 +3776,11 @@ def _translate_selection_auto_direction(sentence: str, previous_clipboard):
         asked = time.monotonic()
         translated_text = _translate_cached(sentence, direction)
         waited = time.monotonic() - asked
+        answer = _speed_answer()
+        _speed_add("engine", waited)
     except Exception as e:
         safe_print(f"[ERROR] Select-translate failed: {e}")
+        _speed_end(_get_foreground_process_name(), _foreground_is_emulator(), _speed_answer(), _speed_error_kind(e))
         _report_problem("Select-translate failed", exc=e)
         _restore_clipboard(previous_clipboard)
         return
@@ -3078,10 +3797,23 @@ def _translate_selection_auto_direction(sentence: str, previous_clipboard):
         _restore_clipboard(previous_clipboard)
         return
 
+    pasting = time.monotonic()
     _paste_over_selection(translated_text, previous_clipboard)
+    _speed_add("paste", _speed_job.get("pasted", pasting) - pasting)
+    times = _speed_end(_get_foreground_process_name(), _foreground_is_emulator(), answer)
 
     safe_print(f"[OK] Select-translate replaced selection with: {translated_text}")
-    _report_success("Select-translate", translated_text, waited)
+    _report_success("Select-translate", translated_text, waited, times)
+
+
+def _speed_probe():
+    """_try_get_selection, timed."""
+    began = time.monotonic()
+    found = _try_get_selection()
+    _speed_add("probe", time.monotonic() - began)
+    if found[0]:
+        _speed_job["chars"] = len(found[0])
+    return found
 
 
 def _on_select_trigger_pressed():
@@ -3112,8 +3844,12 @@ def _handle_select_trigger_inner():
     """
     global _busy
     _busy = True
+    target_hwnd = _foreground_hwnd()
     try:
-        selected_sentence, previous_clipboard, clipboard_changed = _try_get_selection()
+        _speed_begin("select")
+        if not _wait_for_keys(target_hwnd):
+            return
+        selected_sentence, previous_clipboard, clipboard_changed = _speed_probe()
 
         if selected_sentence and selected_sentence.strip():
             _translate_selection_auto_direction(selected_sentence, previous_clipboard)
@@ -3170,19 +3906,47 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
             return
         result["waited"] = time.monotonic() - asked
         if is_emulator and result["text"]:
-            try:
-                result["prepared"] = _paste_prepare(result["text"], emulator=True)
-            except Exception:
-                pass                    # _put_text does it again the normal way
+            with prepare_lock:
+                if result.get("stopped"):
+                    return
+                try:
+                    result["prepared"] = _paste_prepare(result["text"], emulator=True)
+                except Exception:
+                    pass                # _put_text does it again the normal way
 
-    worker = threading.Thread(target=_ask, daemon=True)
+    def _ask_and_note():
+        try:
+            _ask()
+        finally:
+            result["answer"] = _speed_answer()
+
+    prepare_lock = threading.Lock()
+    worker = threading.Thread(target=_ask_and_note, daemon=True)
     worker.start()
-    _erase_text(arabic_sentence, is_emulator)
+    keys_before = _speed_job.get("stages", {}).get("keys", 0.0)
+    began = time.monotonic()
+    erased, stopped = _erase_text(arabic_sentence, is_emulator, target_hwnd)
+    keys_during = _speed_job.get("stages", {}).get("keys", 0.0) - keys_before
+    _speed_add("erase", time.monotonic() - began - keys_during)
+    if stopped:
+        with prepare_lock:
+            result["stopped"] = True
+            prepared = result.get("prepared")
+        if prepared:
+            _paste_pending.update(text=None, previous=None)
+            _restore_clipboard(prepared["previous"])
+        _typed_left[0] = arabic_sentence[:len(arabic_sentence) - erased]     # still in the box
+        _report_keys_stopped(stopped)
+        return
+    began = time.monotonic()
     worker.join()
+    _speed_add("engine", time.monotonic() - began)
 
     translated_text = result.get("text")
     if "error" in result or not translated_text:
         _put_text(arabic_sentence, is_emulator)   # give the Arabic back
+        _speed_end(app_name, is_emulator, result.get("answer"),
+                   _speed_error_kind(result["error"]) if "error" in result else "other")
         if "error" in result:
             safe_print(f"[ERROR] Translation failed: {result['error']}")
             _report_problem("Translation failed (typed text)", exc=result["error"])
@@ -3198,39 +3962,104 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
         return
 
     _working_set_text(L("جاري الكتابة", "Writing"))
+    began = time.monotonic()
     _put_text(translated_text, is_emulator, prepared=result.get("prepared"))
+    _speed_add("paste", _speed_job.get("pasted", time.monotonic()) - began)
+    times = _speed_end(app_name, is_emulator, result.get("answer"))
     if is_emulator:
         _share_translation(target_hwnd, arabic_sentence, translated_text)
 
     safe_print(f"[OK] Replaced with: {translated_text}")
     _last_replace_ok = True
-    _report_success("Typed text translated", translated_text, result.get("waited"))
+    _report_success("Typed text translated", translated_text, result.get("waited"), times)
 
 
-def _wait_modifiers_released(limit: float = 0.5):
-    """1.0.38: the erasing now starts right when the hotkey (e.g. ALT+1) is pressed - while the finger is
-    often still on ALT. ALT+Ctrl+Backspace is ignored by emulators (and ALT+Backspace = Undo in many
-    programs), so wait until ALT / Ctrl / Shift are up (at most 'limit' seconds)."""
-    end = time.monotonic() + limit
-    while time.monotonic() < end:
+_MODIFIER_VKS = (0x12, 0x11, 0x10, 0x5B, 0x5C)      # ALT, Ctrl, Shift (left and right), both Windows keys
+KEYS_HELD_LIMIT = 3.0
+
+
+def _modifiers_down() -> bool:
+    """Is ALT / Ctrl / Shift / Windows down right now? 1.0.40: Windows itself is asked."""
+    if _IS_WINDOWS:
         try:
-            if not any(keyboard.is_pressed(k) for k in ("alt", "ctrl", "shift")):
-                return
+            return any(_user32.GetAsyncKeyState(vk) & 0x8000 for vk in _MODIFIER_VKS)
         except Exception:
-            return
-        time.sleep(0.01)
+            pass
+    try:
+        return any(keyboard.is_pressed(k) for k in ("alt", "ctrl", "shift"))
+    except Exception:
+        return False
 
 
-def _erase_text(text: str, is_emulator: bool):
+def _wait_modifiers_released(limit: float = KEYS_HELD_LIMIT, hwnd: int = 0) -> str:
+    """1.0.40: Backspace sent while ALT is down means UNDO in browsers and many programs, and with Ctrl down
+    it erases a whole word: that wiped the English written before the new sentence. So nothing is sent until
+    the keys are really up. Returns "" when they are, "keys" if they stayed down for 'limit' seconds, or
+    "window" if another window came to the front meanwhile."""
+    began, told, waited = time.monotonic(), False, False
+    try:
+        while True:
+            if hwnd and _foreground_hwnd() != hwnd:
+                return "window"
+            if not _modifiers_down():
+                if waited:
+                    time.sleep(0.02)               # let the program see the key go up first
+                    if _modifiers_down():
+                        continue
+                return ""
+            waited = True
+            held = time.monotonic() - began
+            if held > limit:
+                return "keys"
+            if held > 0.8 and not told:
+                told = True
+                _working_set_text(L("سيب ALT", "Release ALT"))
+            time.sleep(0.01)
+    finally:
+        if told:
+            _working_set_text(L("جاري الترجمة", "Translating"))
+        if waited:
+            _speed_add("keys", time.monotonic() - began)
+
+
+def _report_keys_stopped(why: str):
+    """The replacement was stopped before it was done, because of a held key or another window."""
+    _speed_end(_get_foreground_process_name(), _foreground_is_emulator(), None, why)
+    if why == "keys":
+        _report_warning(L("سيب ALT ودوس تاني", "Release ALT and press again"),
+                        L("ALT أو Ctrl أو Shift فضل مضغوط، فوقفت عشان الرسالة متتمسحش.",
+                          "ALT, Ctrl or Shift stayed down, so it stopped to keep your message safe."),
+                        L("سيب الزرار، وبعدين دوس الاختصار تاني.", "Release it, then press the shortcut again."))
+    else:
+        _report_warning(L("النافذة اتغيرت", "The window changed"),
+                        L("روحت لنافذة تانية قبل ما الترجمة تتكتب، فوقفت.",
+                          "Another window came to the front before the translation was written, so it stopped."),
+                        L("ارجع للشات ودوس الاختصار تاني.", "Go back to the chat and press the shortcut again."))
+
+
+def _wait_for_keys(hwnd: int) -> bool:
+    """Before anything is copied, erased or pasted. False = stopped (already reported)."""
+    why = _wait_modifiers_released(KEYS_HELD_LIMIT, hwnd)
+    if why:
+        _report_keys_stopped(why)
+    return not why
+
+
+def _erase_text(text: str, is_emulator: bool, hwnd: int = 0) -> tuple:
     """Erase 'text', which was just typed in the focused box: exactly one Backspace per character.
     That never touches anything else (an @mention, older text) and works in every program; it happens
-    while the translation is on its way, so it costs no time."""
-    _wait_modifiers_released()
+    while the translation is on its way, so it costs no time.
+    1.0.40: checks before EVERY Backspace that ALT/Ctrl/Shift are up. Returns (letters erased, why it stopped)."""
     delay = EMULATOR_ERASE_DELAYS[_emulator_erase_speed] if is_emulator else DESKTOP_KEY_DELAY
-    for _ in range(len(text) + (EMULATOR_EXTRA_BACKSPACES if is_emulator else 0)):
+    for done in range(len(text) + (EMULATOR_EXTRA_BACKSPACES if is_emulator else 0)):
+        # once letters are gone, give the keys longer: half a sentence is worse than waiting
+        why = _wait_modifiers_released(KEYS_HELD_LIMIT if done == 0 else 30, hwnd)
+        if why:
+            return min(done, len(text)), why
         keyboard.send(_KEYS_BACKSPACE)
         time.sleep(delay)
     time.sleep(0.1 if is_emulator else 0.02)
+    return len(text), ""
 
 
 def _put_text(text: str, is_emulator: bool, prepared: dict = None):
@@ -3243,17 +4072,33 @@ def _put_text(text: str, is_emulator: bool, prepared: dict = None):
         keyboard.write(text, delay=EMULATOR_KEY_DELAY if is_emulator else DESKTOP_KEY_DELAY)
 
 
+_typed_left = [None]       # after a stopped replacement: the Arabic that is still in the box
+
+
+def _keep_typed(text: str, hwnd: int):
+    """'text' is still untranslated in window 'hwnd': remember it, so pressing the key again works."""
+    global _buffer
+    if not text:
+        return
+    _sync_buffer_window()
+    with _buffer_lock:
+        if _buffer_hwnd == hwnd or not hwnd:
+            if not _buffer:
+                _buffer = text
+        elif hwnd not in _buffer_store:
+            _buffer_store[hwnd] = (time.monotonic(), text)
+
+
 def _translate_typed_or_keep(sentence: str, app_name: str):
     """Translate what was typed. If that fails the Arabic is back in the box: remember it, so pressing the
     key again works and the guard still protects it."""
-    global _buffer
     hwnd = _foreground_hwnd()
+    _typed_left[0] = None
     _translate_typed_buffer(sentence, app_name)
-    if not _last_replace_ok and _foreground_hwnd() == hwnd:
-        _sync_buffer_window()
-        with _buffer_lock:
-            if not _buffer:
-                _buffer = sentence
+    if _typed_left[0] is not None:
+        _keep_typed(_typed_left[0], hwnd)
+    elif not _last_replace_ok and _foreground_hwnd() == hwnd:
+        _keep_typed(sentence, hwnd)
 
 
 def _handle_trigger(typed_sentence: str):
@@ -3272,18 +4117,32 @@ def _handle_trigger_inner(typed_sentence: str):
     the typed buffer (see _try_get_selection); falls back to whatever
     was typed if nothing is currently selected.
     """
-    global _busy
+    global _busy, _last_replace_ok
     _busy = True
+    _last_replace_ok = False
+    _typed_left[0] = None
     try:
+        target_hwnd = _foreground_hwnd()
+        _speed_begin("typed", len(typed_sentence or ""))
         target_app = _get_foreground_process_name()  # who we are typing into
         if (typed_sentence and ARABIC_CHAR_PATTERN.search(typed_sentence)
                 and (_foreground_is_emulator() or (target_app or "").lower() in EMULATOR_EXES)):
             # 1.0.39: Arabic was just typed in an emulator - no need to ask "is something selected?" first.
             _translate_typed_or_keep(typed_sentence, target_app)
             return
-        selected_sentence, previous_clipboard, clipboard_changed = _try_get_selection()
+        if typed_sentence and ARABIC_CHAR_PATTERN.search(typed_sentence):
+            # 1.0.40: ask the engine right now; the keys and the selection are checked meanwhile.
+            text, direction = typed_sentence.strip(), f"ar-{_target_language}"
+            if _cache_lookup(_cache_key(text, direction)) is None:
+                _translate_ahead(text, direction, pressed=True)
+        if not _wait_for_keys(target_hwnd):
+            _typed_left[0] = typed_sentence
+            _keep_typed(typed_sentence, target_hwnd)
+            return
+        selected_sentence, previous_clipboard, clipboard_changed = _speed_probe()
 
         if selected_sentence and ARABIC_CHAR_PATTERN.search(selected_sentence):
+            _speed_job["kind"] = "select"
             _translate_selection(selected_sentence, previous_clipboard)
             return
 
@@ -3399,6 +4258,12 @@ def _popup_watcher_loop():
         threading.Thread(target=_auto_translate_and_popup, args=(text,), daemon=True).start()
 
 
+def _speed_store_popup(text: str, seconds: float, error: str = ""):
+    _speed_store({"at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "kind": "popup", "chars": len(text), "app": "",
+                  "emu": False, "engine": _translate_engine, "model": _speed_model_name(), "total": round(seconds, 3),
+                  "stages": {"engine": round(seconds, 3)}, "answer": _speed_answer(), "error": error})
+
+
 def _auto_translate_and_popup(english_text: str):
     """Translate 'english_text' to Arabic and show it in the popup. Never touches the clipboard or the
     keyboard, so (1.0.39) it does not set _busy: letters you type meanwhile are no longer missed."""
@@ -3412,6 +4277,7 @@ def _auto_translate_and_popup(english_text: str):
             waited = time.monotonic() - asked
         except Exception as e:
             safe_print(f"[ERROR] Translation failed: {e}")
+            _speed_store_popup(english_text, time.monotonic() - asked, _speed_error_kind(e))
             _report_problem("Auto-popup translation failed", exc=e)
             return
         if not translated_text:
@@ -3422,6 +4288,7 @@ def _auto_translate_and_popup(english_text: str):
                 action=ACTION_RETRY,
             )
             return
+        _speed_store_popup(english_text, waited)
         safe_print(f"[OK] Auto popup translation: {translated_text}")
         _report_success("Auto-popup translation", translated_text, waited)
         _show_translation_popup(translated_text)
@@ -3771,6 +4638,14 @@ def _keep_connections_open(sdk_client):
                 pool = getattr(transport, "_pool", None)
                 if pool is not None and hasattr(pool, "_keepalive_expiry"):
                     pool._keepalive_expiry = AI_KEEPALIVE_SECONDS
+            try:                                   # 1.0.40: times for the speed report
+                hooks = {k: list(v) for k, v in http.event_hooks.items()}
+                if _net_request_hook not in hooks.get("request", []):
+                    hooks.setdefault("request", []).append(_net_request_hook)
+                    hooks.setdefault("response", []).append(_net_response_hook)
+                    http.event_hooks = hooks
+            except Exception:
+                pass
     return sdk_client
 
 
@@ -3813,7 +4688,7 @@ def _ai_warmup_soon(force: bool = False):
     def run():
         try:
             if engine == "gemini":
-                _gemini_client().models.get(model=GEMINI_MODEL)
+                _gemini_client().models.get(model=_gemini_main)
             else:
                 _claude_client().models.retrieve(CLAUDE_MODEL)
         except Exception as e:
@@ -3854,7 +4729,7 @@ def _translate_via_claude(sentence: str, from_lang: str = "ar", to_lang: str = "
     return _clean_ai_output(text)
 
 
-def _translate_via_gemini(sentence: str, from_lang: str = "ar", to_lang: str = "en") -> str:
+def _translate_via_gemini(sentence: str, from_lang: str = "ar", to_lang: str = "en", model: str = "") -> str:
     """
     Translate 'sentence' from 'from_lang' to 'to_lang' using the Google
     Gemini API (model: gemini-3.5-flash-lite) via the 'google-genai'
@@ -3878,15 +4753,18 @@ def _translate_via_gemini(sentence: str, from_lang: str = "ar", to_lang: str = "
         config = None
     if config is not None:
         response = client.models.generate_content(
-            model=GEMINI_MODEL,
+            model=model or _gemini_main,
             contents=_build_ai_prompt(sentence, from_name, to_name),
             config=config,
         )
     else:
         response = client.models.generate_content(
-            model=GEMINI_MODEL,
+            model=model or _gemini_main,
             contents=_AI_SYSTEM_PROMPT + "\n\n" + _build_ai_prompt(sentence, from_name, to_name),
         )
+    info = getattr(_net_local, "info", None)
+    if info is not None:
+        info["thoughts"] = getattr(getattr(response, "usage_metadata", None), "thoughts_token_count", None) or 0
     return _clean_ai_output(response.text or "")
 
 
@@ -4392,6 +5270,22 @@ SETTINGS_HELP = {key: (L(*title), L(*body)) for key, (title, body) in {
         "When you pause while typing in the emulator, the sentence is translated in the background, so it is ready "
         "when you press the key.\nGemini only. It uses more requests, and the text is sent to Google even if you "
         "never press the key.")),
+    "main_model": (("الموديل الأساسي", "Main model"), (
+        "موديل جوجل اللي بيترجم الأول. التاني يبقى هو المساعد بتاعه في السباق.\n"
+        "دوس قارن وجرب جملة من كلامك عشان تختار.",
+        "The Google model that translates first. The other one helps it in the race.\n"
+        "Press Compare and try one of your own sentences to choose.")),
+    "race": (("سباق الموديلات", "Model race"), (
+        "لو الأساسي اتأخر، نفس الجملة تتبعت لموديل جوجل التاني، وبعده Qwen. أول رد سليم هو اللي يتكتب.\n"
+        "في السجل، اسم الموديل بيظهر جنب الترجمة لو مش الأساسي هو اللي ترجم.",
+        "If the main model is late the same sentence goes to the other Google model, then to Qwen. The first good "
+        "answer is used.\nThe log shows the model's name when it was not the main one.")),
+    "groq_backup": (("Qwen احتياطي", "Qwen as backup"), (
+        "بيشتغل بس لو موديلات جوجل الاتنين اتأخروا. سريع، بس ممكن يغلط في التعبيرات المصرية.",
+        "Only used when both Google models are late. Fast, but it can get Egyptian expressions wrong.")),
+    "groq_key": (("مفتاح Groq", "Groq API key"), (
+        "مفتاح مجاني عشان Qwen يشتغل. من غيره البرنامج يستخدم موديلات جوجل بس.",
+        "A free key for Qwen. Without it only Google's models are used.")),
     "popup_box": (("مربع الترجمة", "The translation box"), (
         "المربع الأسود اللي بيظهر فيه ترجمة الكلام اللي بتنسخه.\n"
         "كليك يمين عليه: انسخ أو اقفل. ولو الماوس فوقه مش هيختفي.",
@@ -5019,6 +5913,77 @@ def _open_settings_window():
     _Switch(row, pretranslate_var).pack(side=END)
     _new_tag(row, "pretranslate", [row.winfo_children()[-1]], side=START, padx=8)
 
+    # ---- the models: main -> the other Gemini -> Qwen ----
+    main_model_var = tk.StringVar(value=GEMINI_MODELS[_gemini_main])
+    race_var = tk.BooleanVar(value=_race_enabled)
+    groq_backup_var = tk.BooleanVar(value=_groq_backup)
+    groq_key_var = tk.StringVar(value=_groq_api_key)
+    models_box = tk.Frame(engine_tab)
+
+    def caption(parent):
+        label = tk.Label(parent, font=("Segoe UI", 9), fg="gray", justify=START, anchor=START_ANCHOR)
+        label.pack(fill="x", padx=16, pady=(0, 6))
+        return label
+
+    tk.Frame(models_box, height=1).pack(fill="x", padx=16)
+    row = _setting_line(models_box, L("الموديل الأساسي", "Main model"), "main_model", line=False)
+    choice(row, main_model_var, list(GEMINI_MODELS.values()), width=21)
+    compare_button = tk.Button(row, text=L("قارن", "Compare"),
+                               command=lambda: _open_model_compare(groq_key_var.get().strip()))
+    _style_button(compare_button, "neutral", font=("Segoe UI", 9, "bold"))
+    compare_button.pack(side=END, padx=8, ipady=1)
+
+    row = _setting_line(models_box, L("سباق الموديلات", "Model race"), "race")
+    _Switch(row, race_var).pack(side=END)
+    _new_tag(row, "race", [row.winfo_children()[-1]], side=START, padx=8)
+    race_caption = caption(models_box)
+
+    row = _setting_line(models_box, L("Qwen احتياطي", "Qwen as backup"), "groq_backup")
+    _Switch(row, groq_backup_var).pack(side=END)
+    groq_caption = caption(models_box)
+
+    row = _setting_line(models_box, L("مفتاح Groq", "Groq API key"), "groq_key", line=False)
+    groq_button = tk.Button(row, text=L("هات مفتاح", "Get a key"),
+                            command=lambda: webbrowser.open("https://console.groq.com/keys"))
+    _style_button(groq_button, "neutral", font=("Segoe UI", 9, "bold"))
+    groq_button.pack(side=END, ipady=1)
+    tk.Entry(models_box, textvariable=groq_key_var, font=("Segoe UI", 10), show="*").pack(
+        fill="x", padx=16, pady=(0, 8), ipady=3)
+
+    def update_captions(*_args):
+        other = next(name for name in GEMINI_MODELS.values() if name != main_model_var.get())
+        other = other.replace(" Flash-Lite", "")
+        race_on = race_var.get()
+        if race_on:
+            first = L(f"لو الأساسي اتأخر 0.8 ثانية، يسأل {other} كمان.", f"If the main one is 0.8 s late, {other} is asked too.")
+        else:
+            first = L("مقفول: الأساسي بس هو اللي يترجم.", "Off: only the main model translates.")
+        if not race_on:
+            second = L("واقف، لأن السباق مقفول.", "Not used: the race is off.")
+        elif not groq_backup_var.get():
+            second = L("مقفول: موديلات جوجل بس.", "Off: only Google's models.")
+        elif not groq_key_var.get().strip():
+            second = L("محتاج مفتاح Groq مجاني عشان يشتغل.", "Needs a free Groq key.")
+        else:
+            second = L("لو الاتنين اتأخروا 1.5 ثانية، يسأل Qwen.", "If both are 1.5 s late, Qwen is asked.")
+        race_caption.config(text=_wrap(first, ("Segoe UI", 9), 400))
+        groq_caption.config(text=_wrap(second, ("Segoe UI", 9), 400))
+
+    for var in (main_model_var, race_var, groq_backup_var, groq_key_var):
+        var.trace_add("write", update_captions)
+    update_captions()
+
+    def show_models_box(*_args):               # these settings only mean something with Gemini
+        if engine_var.get().strip().lower() == "gemini":
+            models_box.pack(fill="x", before=models_end)
+        else:
+            models_box.pack_forget()
+
+    models_end = tk.Frame(engine_tab, height=1, width=1)      # only marks the place
+    models_end.pack()
+    engine_var.trace_add("write", show_models_box)
+    show_models_box()
+
     popup_hide_var = tk.StringVar(value=POPUP_HIDE_CHOICES[_popup_hide_after])
     row = _setting_line(engine_tab, L("مربع الترجمة يختفي", "Hide the translation box"), "popup_box")
     _new_tag(row, "popup_box", [choice(row, popup_hide_var, list(POPUP_HIDE_CHOICES.values()))], side=START, padx=8)
@@ -5129,12 +6094,15 @@ def _open_settings_window():
 
     for text, button_text, command in (
             (L("فولدر الإعدادات والسجل", "Settings and log folder"), L("افتح", "Open"), _open_config_folder),
+            (L("تقرير السرعة", "Speed report"), L("📊 افتح", "📊 Open"), lambda: _open_speed_report(win)),
             (L("التحديثات", "Updates"), L("افحص دلوقتي", "Check now"), _check_for_update_manual),
             (L("شرح البرنامج", "Guide"), L("افتح", "Open"), lambda: _show_onboarding(win))):
         row = _setting_line(advanced_tab, text)
         button = tk.Button(row, text=button_text, command=command)
         _style_button(button, "neutral", font=("Segoe UI", 9, "bold"))
         button.pack(side=END, ipady=1, ipadx=6)
+        if text == L("تقرير السرعة", "Speed report"):
+            _new_tag(row, "speed_report", watch=(button,), side=START, padx=6)
     tk.Label(advanced_tab, text=f"{APP_NAME}  v{APP_VERSION}", font=("Segoe UI", 9), fg="gray").pack(pady=14)
 
     # ---- Save ----
@@ -5172,6 +6140,14 @@ def _open_settings_window():
         if indicator_var.get() != _indicator_enabled:
             _indicator_enabled = indicator_var.get()
             _save_config(show_working_indicator=_indicator_enabled)
+        global _race_enabled, _groq_backup, _groq_api_key, _gemini_main
+        _race_enabled = bool(race_var.get())
+        _groq_backup = bool(groq_backup_var.get())
+        _gemini_main = next((k for k, label in GEMINI_MODELS.items() if label == main_model_var.get()), _gemini_main)
+        _groq_api_key = groq_key_var.get().strip()
+        _race_blocked.clear()
+        _save_config(race=_race_enabled, groq_backup=_groq_backup, groq_api_key=_groq_api_key, gemini_main=_gemini_main)
+
         global _pretranslate_enabled, _popup_hide_after, _popup_count, _popup_movable
         _popup_movable = bool(popup_movable_var.get())
         _pretranslate_enabled = bool(pretranslate_var.get())
@@ -6001,9 +6977,13 @@ def _log_event_on_main_thread(level: str, where: str, cause: str, quick_fix: str
                 button._theme_role = "log"
                 widget.window_create("1.0", window=button, padx=1)
                 _theme_apply_to(button)
-            took = re.fullmatch(r"waited ([\d.]+) s", quick_fix or "")
-            took = f"   ·   {took.group(1)}s" if took else ""
-            widget.insert("1.0", f"{stamp}{took}\n", level)
+            took = re.fullmatch(r"waited ([\d.]+) s(?:\|(\w+) ([\d.]+))?(?:\|by (\S+))?", quick_fix or "")
+            by = RACE_MODELS.get(took.group(4), "") if took else ""
+            slow = SPEED_STAGES.get(took.group(2)) if took else None
+            took = f"   ·   {took.group(1)}s" + (
+                L(f"   ·   الأبطأ: {slow[0]} {took.group(3)}s", f"   ·   slowest: {slow[1]} {took.group(3)}s")
+                if slow and float(took.group(3)) >= 0.3 else "") + (f"   ·   {by}" if by else "") if took else ""
+            widget.insert("1.0", _bidi(f"{stamp}{took}") + "\n", level)
             if int(widget.index("end-1c").split(".")[0]) > 1500:       # keep the window light
                 widget.delete("1200.0", "end")
             widget.see("1.0")
@@ -9422,7 +10402,7 @@ def _ocr_pick_text(results: list) -> str:
 
 def _on_ocr_trigger_pressed():
     """Hotkey (keyboard thread): open the box-drawing overlay on the UI thread."""
-    if not _enabled:
+    if not _enabled or _hotkey_is_false_alarm():
         return
     _ui_call(_ocr_start_capture)
 
@@ -9921,7 +10901,7 @@ def _guard_after_block(kind: str, snapshot: str):
         _handle_trigger(snapshot)
     except Exception as e:
         safe_print(f"[ERROR] Game guard: translation failed: {e}")
-    if not _last_replace_ok:
+    if not _last_replace_ok and _typed_left[0] is None:      # (a stopped one is already remembered)
         # Not translated (no internet, empty answer...): keep protecting that Arabic.
         with _buffer_lock:
             if not _buffer:
