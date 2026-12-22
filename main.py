@@ -264,18 +264,15 @@ COUNTER_APP_USER_MODEL_ID = "YallaTeamEG.WorkCounter"   # must match the install
 #   {"version": "1.0.1", "url": "https://github.com/.../YallaTeam_Setup.exe",
 #    "notes": "optional: what is new"}
 # ---------------------------------------------------------------------
-APP_VERSION = "1.0.38"
+APP_VERSION = "1.0.39"
 UPDATE_INFO_URL = "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 10
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60
 UPDATE_CHECK_INTERVAL_HOURS = 6
 
-TYPING_SPEED_PRESETS = {
-    "turbo": 0.002,   # very fast - regular desktop apps, browsers, editors
-    "normal": 0.01,   # default - good balance for general use
-    "safe": 0.03,     # slower but reliable - games/emulators that drop fast input
-}
-DEFAULT_TYPING_SPEED_PROFILE = "normal"
+# Seconds between simulated keys (1.0.39: chosen by the program, no longer a setting).
+DESKTOP_KEY_DELAY = 0.005     # ordinary programs
+EMULATOR_KEY_DELAY = 0.03     # typing in an emulator (only when pasting is impossible)
 
 # Set this to True temporarily to print every key the program reads,
 # and what it decides to do with it. This is the fastest way to find
@@ -305,7 +302,7 @@ HOTKEY_PRESETS = [
 # (500,000 characters/month) as well as a paid Pro tier - either key
 # works here. "custom" needs no code changes ever - see
 # _translate_via_custom_ai() below.
-ENGINE_PRESETS = ["google", "bing", "baidu", "argos", "claude", "gemini", "deepl", "custom"]
+ENGINE_PRESETS = ["google", "bing", "claude", "gemini", "deepl", "custom"]
 CLAUDE_MODEL = "claude-haiku-4-5-20251001"  # cheapest current model, plenty for translation
 GEMINI_MODEL = "gemini-3.5-flash-lite"  # current GA model, fast & cheap, available to new API keys
 
@@ -341,8 +338,6 @@ TARGET_LANGUAGE_PRESETS = [
     ("sw", "Swahili"),
 ]
 TARGET_LANGUAGE_CODE_TO_NAME = dict(TARGET_LANGUAGE_PRESETS)
-TARGET_LANGUAGE_NAME_TO_CODE = {name: code for code, name in TARGET_LANGUAGE_PRESETS}
-TARGET_LANGUAGE_NAMES = [name for _code, name in TARGET_LANGUAGE_PRESETS]
 DEFAULT_TARGET_LANGUAGE = "en"
 
 # How long (seconds) to wait for a translation before giving up and
@@ -509,11 +504,71 @@ def _append_log_to_file(level: str, where: str, cause: str, quick_fix: str):
         safe_print(f"[ERROR] Could not write to log.txt: {e}")
 
 
+CONFIG_BACKUP_PATH = CONFIG_FILE_PATH + ".bak"
+_config_thread_lock = threading.RLock()
+
+
+class _ConfigFileLock:
+    """Only one thread of one program (translator OR counter) changes config.json at a time."""
+
+    def __enter__(self):
+        _config_thread_lock.acquire()
+        self.file = None
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            self.file = open(CONFIG_FILE_PATH + ".lock", "a+b")
+            deadline = time.monotonic() + 3.0
+            while True:
+                try:
+                    self.file.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        break                       # never hang the program because of a lock
+                    time.sleep(0.02)
+        except Exception:
+            pass
+        return self
+
+    def __exit__(self, *_exc):
+        try:
+            if self.file is not None:
+                self.file.close()                   # closing also releases the lock
+        except Exception:
+            pass
+        _config_thread_lock.release()
+
+
+def _read_config_file(path: str):
+    """The settings in 'path'; None if the file is missing or damaged. Raises OSError if it cannot be read."""
+    for attempt in range(10):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else None
+        except FileNotFoundError:
+            return None
+        except ValueError:                          # damaged / half-written
+            return None
+        except OSError:                             # being replaced by the other program right now
+            if attempt == 9:
+                raise
+            time.sleep(0.03)
+
+
 def _load_config() -> dict:
-    """Read the saved settings from the local config file, if any."""
+    """Read the saved settings from the local config file (or its backup, if the file is damaged)."""
     try:
-        with open(CONFIG_FILE_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
+        data = _read_config_file(CONFIG_FILE_PATH)
+        if data is None:
+            data = _read_config_file(CONFIG_BACKUP_PATH)
+        return data if data is not None else {}
     except Exception:
         return {}
 
@@ -523,13 +578,29 @@ def _save_config(**updates):
     Update one or more keys in the local config file, preserving
     whatever else is already saved there (e.g. saving a new hotkey
     doesn't erase the previously saved API key).
+    1.0.39: the translator and the counter share this file. It is changed under a lock, written to a
+    temporary file first and then swapped in, and the last good copy is kept as config.json.bak.
     """
     try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        data = _load_config()
-        data.update(updates)
-        with open(CONFIG_FILE_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+        with _ConfigFileLock():
+            current = _read_config_file(CONFIG_FILE_PATH)       # OSError -> do not save over what we cannot read
+            data = current if current is not None else (_read_config_file(CONFIG_BACKUP_PATH) or {})
+            data.update(updates)
+            text = json.dumps(data)
+            for path in ((CONFIG_FILE_PATH, CONFIG_BACKUP_PATH)):
+                tmp = path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(text)
+                    f.flush()
+                    os.fsync(f.fileno())
+                for attempt in range(20):
+                    try:
+                        os.replace(tmp, path)
+                        break
+                    except OSError:
+                        if attempt == 19:
+                            raise
+                        time.sleep(0.03)
     except Exception as e:
         safe_print(f"[ERROR] Could not save settings: {e}")
 
@@ -537,16 +608,249 @@ def _save_config(**updates):
 _saved_config = _load_config()  # Read once at import time
 
 
+# =========================================================================
+# 1.0.39: THE PROGRAM'S OWN LANGUAGE - Arabic or English (not the translation language).
+# L("عربي", "English") picks one. T("English") looks fixed English messages up in _AR_MESSAGES
+# (used in the few places every message goes through). Asked once, then Settings > General.
+# =========================================================================
+UI_LANGUAGES = {"ar": "العربية", "en": "English"}
+_ui_lang = _saved_config.get("ui_language")
+_AR_RE = re.compile("[\u0600-\u06ff]")
+_LTR_RE = re.compile(r"[A-Za-z0-9(){}\[\]«»+.:؟!،…\-/%]")
+
+
+def _bidi(text: str) -> str:
+    """Windows' text drawing in Tk starts every line left-to-right, which scrambles Arabic mixed with English,
+    digits or punctuation. Marking each line as right-to-left fixes the order."""
+    if os.name != "nt" or not _AR_RE.search(text):
+        return text
+    return "\n".join("\u202b" + line + "\u202c" if _AR_RE.search(line) and _LTR_RE.search(line)
+                     and not line.startswith("\u202b") else line for line in text.split("\n"))
+
+
+def _unbidi(text: str) -> str:
+    return text.replace("\u202b", "").replace("\u202c", "")
+
+
+def L(arabic: str, english: str) -> str:
+    return english if _ui_lang == "en" else _bidi(arabic)
+
+
+def _wrap(text: str, font, pixels: int) -> str:
+    """Break long text into lines ourselves (Tk's own wrapping loses the right-to-left mark on line 2...)."""
+    import tkinter.font as tkfont
+    measure = tkfont.Font(font=font).measure
+    out = []
+    for line in _unbidi(text).split("\n"):
+        current = ""
+        for word in line.split(" "):
+            attempt = f"{current} {word}" if current else word
+            if current and measure(attempt) > pixels:
+                out.append(current)
+                current = word
+            else:
+                current = attempt
+        out.append(current)
+    text = "\n".join(out)
+    return text if _ui_lang == "en" else _bidi(text)
+
+
+# Fixed English messages -> Arabic, for T(). "{}" stands for any text (a key, a name, a number).
+_AR_MESSAGES = {
+    # titles
+    "Typed text translated": "اتترجمت", "Selection translated": "اتترجم النص المحدد",
+    "Select-translate": "اتترجم النص المحدد", "Auto-popup translation": "ترجمة المنسوخ",
+    "Retry succeeded": "اتترجمت تاني", "Retry failed": "الترجمة فشلت تاني",
+    "Translator started": "البرنامج اشتغل", "Translator enabled": "الترجمة اشتغلت",
+    "Translator disabled": "الترجمة وقفت", "Translator": "المترجم", "Enabled": "شغّال", "Disabled": "واقف",
+    "Settings applied": "الإعدادات اتحفظت", "Tone changed": "الأسلوب اتغيّر", "Engine changed": "المحرك اتغيّر",
+    "Target language changed": "لغة الترجمة اتغيّرت", "Arabic style changed": "أسلوب العربي اتغيّر",
+    "Arabic style": "أسلوب العربي", "Nothing to translate": "مفيش حاجة تتترجم", "Nothing to retry": "مفيش حاجة تتعاد",
+    "Empty translation": "الترجمة رجعت فاضية", "Translation failed (typed text)": "الترجمة فشلت",
+    "Translation failed (selected text)": "ترجمة النص المحدد فشلت", "Select-translate failed": "ترجمة النص المحدد فشلت",
+    "Auto-popup translation failed": "ترجمة المنسوخ فشلت", "Auto popup translation": "ترجمة المنسوخ",
+    "Auto EN → AR popup mode ON": "ترجمة المنسوخ اشتغلت", "Auto EN → AR popup mode OFF": "ترجمة المنسوخ وقفت",
+    "Start with Windows": "يفتح مع ويندوز", "Copied": "اتنسخ", "Added to favorites": "اتضافت للمفضلة",
+    "Favorite": "المفضلة", "Still running": "البرنامج لسه شغال", "Restart": "إعادة تشغيل", "Exit": "خروج",
+    "Update": "التحديث", "Update available": "في نسخة جديدة", "Update failed": "التحديث فشل",
+    "Downloading update": "بينزّل التحديث", "Update downloaded": "التحديث نزل", "Update download": "تنزيل التحديث",
+    "Update failed - details": "تفاصيل فشل التحديث", "Text copied from the screen": "اتنسخ كلام من الشاشة",
+    "Copy text from screen failed": "نسخ الكلام من الشاشة فشل", "Provider test failed": "اختبار المزوّد فشل",
+    "Blocked: Arabic message not sent": "رسالة عربي اتمنعت", "Game guard unavailable": "منع إرسال العربي مش شغال",
+    "Popup trigger key unavailable": "اختصار ترجمة المنسوخ مش شغال",
+    "Copy-text key unavailable": "اختصار النسخ من الشاشة مش شغال",
+    "Select-translate trigger key unavailable": "اختصار ترجمة المحدد مش شغال",
+    "Work timer finished": "وقت الشغل خلص", "Work timer: could not save": "العدّاد مقدرش يحفظ",
+    "Work counter: mouse clicks unavailable": "العدّاد مش شايف ضغطات الماوس",
+    "Work timer window": "نافذة العدّاد", "Counter settings": "إعدادات العدّاد", "Work timer reset": "ريسيت العدّاد",
+    "Work timer alert": "تنبيه العدّاد", "Work timer mini box": "الصندوق الصغير", "Work timer start": "تشغيل العدّاد",
+    "{} - usage warning": "{}: الرصيد قرّب يخلص", "{} - Startup Error": "{}: مشكلة في التشغيل",
+    # causes
+    "The '{}' engine answered, but returned no text - your selection was left untouched.":
+        "محرك {} رد من غير نص، والكلام اللي حددته فضل زي ما هو.",
+    "The '{}' engine answered, but returned no text - what you typed was put back.":
+        "محرك {} رد من غير نص، والكلام اللي كتبته رجع مكانه.",
+    "The '{}' engine returned no text for the copied English.": "محرك {} رد من غير نص.",
+    "The engine returned an empty result.": "المحرك رد من غير نص.",
+    "No failed translation is stored yet.": "لسه مفيش جملة اتترجمت.",
+    "No text seems to be selected right now.": "مفيش كلام متحدد دلوقتي.",
+    "Nothing was selected and the typed buffer was empty.": "مفيش كلام متحدد ومفيش عربي اتكتب.",
+    "Text was captured, but it contained no Arabic characters.": "الكلام مفيهوش عربي.",
+    "'{}' could not be registered - another program is probably already using it.":
+        "الاختصار {} مش متاح، غالبًا برنامج تاني بيستخدمه.",
+    "The chat box still held untranslated Arabic.": "الكلام اللي في الخانة لسه عربي.",
+    "Turned ON.": "اشتغل.", "Turned OFF.": "اتقفل.",
+    "Turned ON - copy English text to see its Arabic translation.": "اشتغلت: انسخ أي كلام وترجمته تظهر.",
+    "Could not update this setting - see details in the console/log.": "مقدرتش أغيّر الإعداد ده.",
+    "The translation is on your clipboard.": "الترجمة اتنسخت، الزقها بـ Ctrl+V.",
+    "The favorite was copied to the clipboard - paste it with Ctrl+V.": "اتنسخت، الزقها بـ Ctrl+V.",
+    "You can find it under the Favorites tab - click it any time to copy.": "هتلاقيها في تبويب المفضلة، ودوس عليها تتنسخ.",
+    "The window is hidden next to the clock. Click the tray icon to bring it back - translation keeps working meanwhile.":
+        "البرنامج مستخبي جنب الساعة والترجمة شغالة. دوس على أيقونته يرجع.",
+    "Tone is now: {}": "الأسلوب: {}", "Engine: {}": "المحرك: {}", "Now: Arabic ↔ {}": "عربي ↔ {}",
+    "Arabic: {}": "العربي: {}", "Only {}% is left. Top up soon or switch engine.": "فاضل {}% بس. اشحن أو غيّر المحرك.",
+    "{}% is left.": "فاضل {}%.", "Version {}": "الإصدار {}",
+    "Untranslated Arabic will NOT be blocked. Try running the program as Administrator.":
+        "العربي مش هيتمنع. جرّب تشغّل البرنامج كمسؤول (Administrator).",
+    "Unexpected error: {}": "خطأ مش متوقع: {}",
+    "No {} API key is set. Open Settings and paste your key first.": "مفيش مفتاح لمحرك {}.",
+    "The '{}' engine has no API key yet.": "محرك {} لسه من غير مفتاح.",
+    "The 'custom' engine has no AI provider set up yet.": "المحرك المخصص لسه من غير مزوّد.",
+    # what to do
+    "Press 'Quick fix' to try again, or switch engine in Settings.": "جرّب تاني، أو غيّر المحرك من الإعدادات.",
+    "Try a different engine in Settings.": "غيّر المحرك من الإعدادات.",
+    "Type or select a sentence and press the trigger key first.": "اكتب جملة أو حددها ودوس الاختصار الأول.",
+    "Select a sentence with the mouse (Arabic or English), then press {}.": "حدد الكلام بالماوس وبعدين دوس {}.",
+    "Select a sentence with the mouse, or type one, then press {}. If typing never fills the buffer, make sure the Arabic keyboard layout is active and that the program runs as Administrator.":
+        "اكتب جملة عربي أو حددها وبعدين دوس {}. لو المشكلة بتتكرر، شغّل البرنامج كمسؤول (Administrator).",
+    "Only Arabic text is translated by this key. For {} -> Arabic, turn on auto-popup mode with {}.":
+        "الاختصار ده بيترجم العربي بس. عشان تترجم لعربي استخدم {1}.",
+    "Pick another engine for now (Engine list), and send this message to the developer so it can be fixed in the next update.":
+        "غيّر المحرك مؤقتًا من الإعدادات، وابعت الرسالة دي للمطوّر.",
+    "Pick another engine for now and send this message to the developer.":
+        "غيّر المحرك مؤقتًا من الإعدادات، وابعت الرسالة دي للمطوّر.",
+    "Press 'Quick fix' to translate again, or pick a faster engine in Settings (current: {}).":
+        "جرّب تاني، أو اختار محرك أسرع من الإعدادات.",
+    "Add credits to your AI provider account (for OpenRouter: openrouter.ai/credits), then press 'Quick fix' to try again.":
+        "اشحن حسابك عند المزوّد وجرّب تاني.",
+    "Open Settings and paste a valid key, or switch back to the free 'google' engine.":
+        "حط مفتاح صح من الإعدادات، أو استخدم google المجاني.",
+    "Wait a few seconds and press 'Quick fix', or switch to another engine in Settings.":
+        "استنى كام ثانية وجرّب تاني، أو غيّر المحرك.",
+    "Check your internet / VPN, then press 'Quick fix' to try again.": "اتأكد من النت أو الـ VPN وجرّب تاني.",
+    "Close it and run it again as Administrator - press 'Quick fix' to restart now.":
+        "شغّل البرنامج كمسؤول (Administrator).",
+    "Switch the engine in Settings (google / bing), then try again.": "غيّر المحرك من الإعدادات وجرّب تاني.",
+    "Press 'Quick fix' to try the same translation again. If it keeps failing, restart the program.":
+        "جرّب تاني. لو فضلت المشكلة، أعد تشغيل البرنامج.",
+    "This is failure #{} in a row - a restart usually clears it. Press 'Quick fix' to restart the program.":
+        "دي المرة رقم {} اللي تفشل ورا بعض. إعادة التشغيل غالبًا بتحلها.",
+    "It is being translated now - press Enter again to send.": "بيتترجم دلوقتي، دوس Enter تاني يتبعت.",
+    "Open Settings and choose a different auto-popup key.": "اختار اختصار تاني من الإعدادات.",
+    "Open Settings and choose a different 'Copy text from screen' key.": "اختار اختصار تاني من الإعدادات.",
+    "Open Settings and choose a different Select-translate key.": "اختار اختصار تاني من الإعدادات.",
+    "Add credits / raise the limit, or switch engine in Settings.": "اشحن الرصيد، أو غيّر المحرك من الإعدادات.",
+    "Enter will still be counted; use the + button for clicks.": "Enter هيتعد عادي، واستخدم زرار + للضغطات.",
+    "Check that the folder is writable.": "اتأكد إن الفولدر مسموح بالكتابة فيه.",
+    "Press 'Minimize to tray' to hide this window next to the clock.": "",
+    "{} = Arabic → {}, {} = toggle the {} → Arabic auto-popup.": "{} للترجمة، و{2} لترجمة المنسوخ.",
+    # questions and boxes
+    "Restart the program now?": "أعيد تشغيل البرنامج دلوقتي؟",
+    "Close the translator completely?\n\n(Use 'Minimize to tray' if you only want to hide it.)":
+        "تقفل البرنامج خالص؟\n\n(لو عايز تخفيه بس، اختار «إخفاء جنب الساعة».)",
+    "You already have the latest version ({}).": "انت على آخر نسخة ({}).",
+    "Version {} is announced, but its download link is not ready yet. Try again a bit later.":
+        "نسخة {} قربت تنزل، جرّب تاني كمان شوية.",
+    "Could not check for updates. Check your internet connection and try again.\n\n({})":
+        "مقدرتش أفحص التحديثات. اتأكد من النت وجرّب تاني.\n\n({})",
+    "Version {} is ready. Open the program and click the green bar to update.":
+        "نسخة {} جاهزة. افتح البرنامج ودوس على الشريط الأخضر.",
+    "Update cancelled.": "التحديث اتلغى.",
+    "Installing... the program will restart by itself.": "بيتثبت... البرنامج هيفتح لوحده.",
+    "Could not register the trigger key ({}).\n\nIt may already be in use by another program.\n\nThe program will now close.":
+        "اختصار الترجمة ({}) مش متاح، غالبًا برنامج تاني بيستخدمه.\n\nالبرنامج هيقفل دلوقتي.",
+    "Could not start the keyboard listener:\n{}\n\nTry running this program as Administrator.\n\nThe program will now close.":
+        "مقدرتش أقرا الكيبورد:\n{}\n\nجرّب تشغّل البرنامج كمسؤول (Administrator).\n\nالبرنامج هيقفل دلوقتي.",
+    "Could not restart automatically:\n{}\n\nPlease close and open the program manually.":
+        "مقدرتش أعيد التشغيل لوحدي:\n{}\n\nاقفل البرنامج وافتحه بنفسك.",
+}
+_AR_PATTERNS = [(re.compile("(.*?)".join(re.escape(part) for part in key.split("{}")) + r"\Z", re.S), value)
+                for key, value in _AR_MESSAGES.items() if "{}" in key]
+
+
+def T(text: str) -> str:
+    """A fixed English message in the program's language (unknown text comes back as it is)."""
+    if _ui_lang == "en" or not text or _AR_RE.search(text):
+        return text
+    if text in _AR_MESSAGES:
+        return _bidi(_AR_MESSAGES[text])
+    for pattern, arabic in _AR_PATTERNS:
+        found = pattern.match(text)
+        if found:
+            groups = found.groups()
+            arabic = re.sub(r"\{(\d)\}", lambda m: groups[int(m.group(1))], arabic)
+            for group in groups:
+                arabic = arabic.replace("{}", group, 1)
+            return _bidi(arabic)
+    return text
+
+
+def _ask_ui_language():
+    """The very first question, before anything else is built. Closing the window = Arabic."""
+    root = tk.Tk()
+    root.title("YallaTeam")
+    root.configure(bg="#1f2023")
+    root.resizable(False, False)
+    root.attributes("-topmost", True)
+    answer = {"lang": "ar"}
+
+    def choose(lang):
+        answer["lang"] = lang
+        root.destroy()
+
+    tk.Label(root, text="اختار لغة البرنامج", font=("Segoe UI", 16, "bold"), fg="white",
+             bg="#1f2023").pack(padx=60, pady=(26, 0))
+    tk.Label(root, text="Choose the program's language", font=("Segoe UI", 11), fg="#a0a4aa",
+             bg="#1f2023").pack(pady=(2, 18))
+    row = tk.Frame(root, bg="#1f2023")
+    row.pack(padx=30, pady=(0, 26))
+    for lang, color in (("ar", "#2e9e5b"), ("en", "#1f7fb8")):
+        tk.Button(row, text=UI_LANGUAGES[lang], width=13, font=("Segoe UI", 13, "bold"), fg="white", bg=color,
+                  activebackground=color, activeforeground="white", relief="flat", bd=0, cursor="hand2",
+                  command=lambda c=lang: choose(c)).pack(side="right" if lang == "ar" else "left", padx=6, ipady=8)
+    root.update_idletasks()
+    w, h = root.winfo_reqwidth(), root.winfo_reqheight()
+    root.geometry(f"+{(root.winfo_screenwidth() - w) // 2}+{(root.winfo_screenheight() - h) // 3}")
+    root.lift()
+    root.focus_force()
+    root.mainloop()
+    return answer["lang"]
+
+
+if _ui_lang not in UI_LANGUAGES:
+    _ui_lang = "ar"
+    if __name__ == "__main__":
+        try:
+            _ui_lang = _ask_ui_language()
+            _save_config(ui_language=_ui_lang)
+        except Exception as _lang_error:
+            safe_print(f"[WARNING] Could not ask for the language: {_lang_error}")
+
+UI_RTL = _ui_lang != "en"
+START = "right" if UI_RTL else "left"       # the side where a line begins
+END = "left" if UI_RTL else "right"
+START_ANCHOR = "e" if UI_RTL else "w"
+COUNTER_TITLE = L("يلا نشتغل", "Yalla Work")
+
+
 # ---- 1.0.35: a small red "جديد" tag on things added in a newer version (no pop-up window) ----
 # The tag stays until the person clicks that control once. A brand-new install shows no tags.
 NEW_FEATURES = {            # feature id -> the version that added it
-    "emu_pick_main": "1.0.33",
-    "profiles": "1.0.34",
-    "link_window": "1.0.34",
-    "mini_pick": "1.0.35",
-    "profile_color": "1.0.35",
-    "arabic_style": "1.0.38",
-    "erase_mode": "1.0.38",
+    "message_notes": "1.0.39",
+    "ui_language": "1.0.39",
+    "emulator_erase_speed": "1.0.39",
+    "pretranslate": "1.0.39",
+    "popup_box": "1.0.39",
 }
 
 
@@ -593,7 +897,7 @@ def _new_tag(parent, feature_id: str, watch=(), **pack_options):
     """A small red 'جديد' label that vanishes (for good) the first time one of `watch` is clicked."""
     if not _feature_is_new(feature_id):
         return None
-    tag = tk.Label(parent, text="جديد", font=("Segoe UI", 7, "bold"), fg="white", bg="#e53935",
+    tag = tk.Label(parent, text=L("جديد", "new"), font=("Segoe UI", 7, "bold"), fg="white", bg="#e53935",
                    padx=4, pady=0)
     _theme_skip.add(str(tag))
     tag.pack(**pack_options)
@@ -1009,6 +1313,8 @@ _buffer_lock = threading.Lock()
 _busy = False              # True while a translate/replace operation is running
 _enabled = True             # Master on/off switch (toggled from the tray menu)
 _translate_engine = _saved_config.get("translate_engine", "google")
+if _translate_engine not in ENGINE_PRESETS:      # baidu / argos were removed in 1.0.39
+    _translate_engine = "google"
 _trigger_key = _saved_config.get("trigger_key", "scroll lock")
 _trigger_components = {p.strip() for p in _trigger_key.split("+")}
 _hotkey_handle = None       # Handle returned by keyboard.add_hotkey, for removal
@@ -1024,14 +1330,6 @@ _deepl_api_key = _saved_config.get("deepl_api_key", "")
 # touching this file - see _translate_via_custom_ai() below.
 _custom_providers = _saved_config.get("custom_providers", {})
 _custom_provider_selected = _saved_config.get("custom_provider_selected", "")
-
-# Typing speed profile ("turbo" / "normal" / "safe") - see
-# TYPING_SPEED_PRESETS above. _key_delay is the actual numeric delay
-# in effect right now, kept in sync with _typing_speed_profile.
-_typing_speed_profile = _saved_config.get("typing_speed_profile", DEFAULT_TYPING_SPEED_PROFILE)
-if _typing_speed_profile not in TYPING_SPEED_PRESETS:
-    _typing_speed_profile = DEFAULT_TYPING_SPEED_PROFILE
-_key_delay = TYPING_SPEED_PRESETS[_typing_speed_profile]
 
 # ---- English -> Arabic "popup preview" trigger (separate from the
 # Arabic -> English in-place replace trigger above) - see
@@ -1105,8 +1403,19 @@ TONE_PRESETS = {
 }
 TONE_ORDER = ["normal", "formal", "casual", "gamer", "street", "street+gamer"]
 
+TONE_LABELS = {
+    "normal": L("عادي", "normal"), "formal": L("رسمي", "formal"), "casual": L("ودّي", "casual"),
+    "gamer": L("جيمر", "gamer"), "street": L("شارع", "street"), "street+gamer": L("شارع + جيمر", "street+gamer"),
+}
+_LANGUAGE_NAMES_AR = {
+    "en": "إنجليزي", "fr": "فرنساوي", "de": "ألماني", "es": "إسباني", "it": "إيطالي", "pt": "برتغالي",
+    "nl": "هولندي", "tr": "تركي", "ru": "روسي", "fa": "فارسي", "ur": "أوردو", "hi": "هندي", "zh": "صيني",
+    "ja": "ياباني", "ko": "كوري", "he": "عبري", "id": "إندونيسي", "sw": "سواحيلي",
+}
+TARGET_LANGUAGE_LABELS = {code: L(_LANGUAGE_NAMES_AR.get(code, name), name) for code, name in TARGET_LANGUAGE_PRESETS}
+
 # 1.0.38: how translations INTO Arabic are written (AI engines only; the free engines always give fusha).
-ARABIC_STYLES = {"egyptian": "عامية مصرية", "fusha": "عربي فصحى"}
+ARABIC_STYLES = {"egyptian": L("عامية مصرية", "Egyptian"), "fusha": L("عربي فصحى", "Formal (MSA)")}
 ARABIC_STYLE_BY_LABEL = {label: key for key, label in ARABIC_STYLES.items()}
 _arabic_style = _saved_config.get("arabic_style", "egyptian")
 if _arabic_style not in ARABIC_STYLES:
@@ -1115,43 +1424,16 @@ DEFAULT_TONE = "normal"
 _translation_tone = _saved_config.get("translation_tone", DEFAULT_TONE)
 if _translation_tone not in TONE_PRESETS:
     _translation_tone = DEFAULT_TONE
-_tone_trigger_key = _saved_config.get("tone_trigger_key", "") or ""
-_tone_trigger_components = (
-    {p.strip() for p in _tone_trigger_key.split("+")} if _tone_trigger_key else set()
-)
-_tone_hotkey_handle = None
 
 # ---- Misc. switches ----
 _cache_enabled = bool(_saved_config.get("cache_enabled", True))
 _indicator_enabled = bool(_saved_config.get("show_working_indicator", True))
-_working_sound = bool(_saved_config.get("working_sound", False))
-
-# Translations LONGER than this many characters are pasted (Ctrl+V) instead of
-# typed key-by-key. 0 = never paste, always type.
-DEFAULT_PASTE_THRESHOLD = 40
-try:
-    _paste_threshold = max(0, min(5000, int(_saved_config.get("paste_threshold", DEFAULT_PASTE_THRESHOLD))))
-except (TypeError, ValueError):
-    _paste_threshold = DEFAULT_PASTE_THRESHOLD
-
-# Per-app typing speed: {"process.exe": "turbo"|"normal"|"safe"}
-DEFAULT_APP_SPEED_RULES = {"hd-player.exe": "safe"}  # BlueStacks
-_raw_app_rules = _saved_config.get("app_speed_rules", DEFAULT_APP_SPEED_RULES)
-if isinstance(_raw_app_rules, dict):
-    _app_speed_rules = {
-        str(k).strip().lower(): v for k, v in _raw_app_rules.items() if v in TYPING_SPEED_PRESETS
-    }
-else:
-    _app_speed_rules = dict(DEFAULT_APP_SPEED_RULES)
-
 
 # ---- "Game guard" (1.0.22) -----------------------------------------------
 # In the programs picked here (the emulator by default):
 #   * Enter / a click on the green send arrow while the chat box still holds
 #     UNTRANSLATED Arabic is blocked: a beep + notice, and the Arabic is
 #     translated in place - press Enter again to send the English.
-#   * optional: before typing a translation, select the whole input box
-#     (Ctrl+A) and delete it, so no Arabic letter can ever be left behind.
 GUARD_APP_PRESETS = [
     ("BlueStacks", "hd-player.exe"), ("LDPlayer", "dnplayer.exe"), ("Nox", "nox.exe"),
     ("MEmu", "memu.exe"), ("MuMu", "mumuplayer.exe"),
@@ -1162,20 +1444,18 @@ DEFAULT_GUARD_APPS = ["hd-player.exe", "dnplayer.exe", "nox.exe", "memu.exe", "m
 EMULATOR_EXES = {"hd-player.exe", "dnplayer.exe", "nox.exe", "memu.exe", "memuplay.exe",
                  "memuconsole.exe", "mumuplayer.exe", "mumunxmain.exe", "mumuvmmheadless.exe"}
 EMULATOR_BACKSPACE_DELAY = 0.05
+# 1.0.39: optional faster erasing in emulators (Settings > Game). Off by default: an emulator that cannot
+# keep up drops some Backspaces and Arabic letters stay behind.
+EMULATOR_ERASE_SPEEDS = {"normal": L("عادي (مضمون)", "Normal (safe)"), "fast": L("سريع", "Fast")}
+EMULATOR_ERASE_DELAYS = {"normal": EMULATOR_BACKSPACE_DELAY, "fast": 0.03}
+_emulator_erase_speed = _saved_config.get("emulator_erase_speed", "normal")
+if _emulator_erase_speed not in EMULATOR_ERASE_SPEEDS:
+    _emulator_erase_speed = "normal"
 # 1.0.32: was 3. Those extra Backspaces ate into text that was NOT typed on the keyboard,
 # e.g. an @mention inserted by tapping a name in the game chat, so the mention vanished.
 # Now it erases exactly what was typed (slowly, so the emulator does not drop any).
 EMULATOR_EXTRA_BACKSPACES = 0
 _guard_enabled = bool(_saved_config.get("guard_block_arabic", True))
-_guard_clear_field = bool(_saved_config.get("guard_clear_field", False))   # 1.0.38: replaced by _erase_mode
-
-# 1.0.38: how the typed Arabic is erased and the translation put in its place - one setting for
-# every program and emulator (main window "المسح واللصق").
-ERASE_MODES = {"word": "بالكلمة", "fast": "سريعة (تحديد الكل)", "char": "حرف حرف (القديمة)"}
-ERASE_MODE_BY_LABEL = {label: key for key, label in ERASE_MODES.items()}
-_erase_mode = _saved_config.get("erase_mode", "word")
-if _erase_mode not in ERASE_MODES:
-    _erase_mode = "word"
 
 _raw_guard_apps = _saved_config.get("guard_apps", DEFAULT_GUARD_APPS)
 _guard_apps = {str(a).strip().lower() for a in (_raw_guard_apps if isinstance(_raw_guard_apps, list)
@@ -1183,6 +1463,35 @@ _guard_apps = {str(a).strip().lower() for a in (_raw_guard_apps if isinstance(_r
 # Touched by the translator whenever it blocks a send, so the separate
 # "يلا نشتغل" counter program does not count that blocked Enter/click.
 GUARD_SIGNAL_PATH = os.path.join(CONFIG_DIR, "send_blocked.signal")
+
+# 1.0.39: the counter program writes every counted message to a note. The game draws its chat as a picture,
+# so the counter cannot read it; the translator tells it here what it just put in which emulator window.
+SENT_TEXT_PATH = os.path.join(CONFIG_DIR, "last_translations.json")
+_sent_texts = {}
+
+
+def _share_translation(hwnd, source: str, text: str):
+    """Translator side: 'in window hwnd, source was replaced by text just now'. Never raises."""
+    if not hwnd or not text:
+        return
+    try:
+        _sent_texts.pop(str(int(hwnd)), None)
+        _sent_texts[str(int(hwnd))] = {"t": time.time(), "source": source, "text": text}
+        while len(_sent_texts) > 10:
+            _sent_texts.pop(next(iter(_sent_texts)))
+        tmp = SENT_TEXT_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(_sent_texts, f, ensure_ascii=False)
+        os.replace(tmp, SENT_TEXT_PATH)
+    except Exception as e:
+        safe_print(f"[WARNING] Could not hand the translation to the counter: {e}")
+
+
+def _foreground_hwnd() -> int:
+    try:
+        return int(_user32.GetForegroundWindow() or 0) if _IS_WINDOWS else 0
+    except Exception:
+        return 0
 
 
 def _guard_parse_apps(text: str) -> set:
@@ -1195,31 +1504,6 @@ def _guard_parse_apps(text: str) -> set:
     return apps
 
 
-def _parse_app_speed_rules(text: str):
-    """'name.exe = safe' lines -> ({name: speed}, [unreadable lines])."""
-    rules, bad = {}, []
-    for raw_line in (text or "").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        sep = "=" if "=" in line else (":" if ":" in line else None)
-        if sep is None:
-            bad.append(line)
-            continue
-        name, speed = (part.strip().lower() for part in line.split(sep, 1))
-        if not name or speed not in TYPING_SPEED_PRESETS:
-            bad.append(line)
-            continue
-        if not name.endswith(".exe"):
-            name += ".exe"
-        rules[name] = speed
-    return rules, bad
-
-
-def _effective_speed_profile(app_name: str) -> str:
-    """The typing-speed profile to use for the app we are typing into."""
-    profile = _app_speed_rules.get((app_name or "").lower())
-    return profile if profile in TYPING_SPEED_PRESETS else _typing_speed_profile
 
 
 def _get_foreground_process_exe() -> str:
@@ -1285,10 +1569,16 @@ def _get_foreground_process_name() -> str:
 EMULATOR_PATH_HINTS = ("bluestacks", "ldplayer", "memu", "mumu", "nox", "msi app player", "gameloop")
 
 
+# Windows itself: never an emulator (picked by a click on the desktop, the taskbar or a folder).
+SYSTEM_EXES = {"explorer.exe", "searchhost.exe", "startmenuexperiencehost.exe", "shellexperiencehost.exe",
+               "taskmgr.exe", "dwm.exe", "lockapp.exe"}
+
+
 def _load_my_emulators() -> list:
     result = []
     for entry in (_saved_config.get("my_emulators") or []):
-        if isinstance(entry, dict) and str(entry.get("exe", "")).strip():
+        if (isinstance(entry, dict) and str(entry.get("exe", "")).strip()
+                and str(entry["exe"]).strip().lower() not in SYSTEM_EXES):
             result.append({
                 "name": str(entry.get("name") or entry.get("exe")),
                 "exe": str(entry["exe"]).strip().lower(),
@@ -1381,16 +1671,13 @@ _paste_failed_reason = [""]
 _paste_pending = {"text": None, "previous": None}   # a restore that has not happened yet
 
 
-def _paste_text_via_clipboard(text: str, emulator: bool = False) -> bool:
-    """
-    Put 'text' on the clipboard, send Ctrl+V, then restore the old clipboard
-    TEXT. Returns False (and does nothing) if the clipboard currently holds
-    something that is not text (image/files) - restoring that is impossible,
-    so the caller types the text key-by-key instead.
-    In an emulator: wait a little before Ctrl+V and restore the old clipboard later, in the background.
-    """
+def _paste_prepare(text: str, emulator: bool = False):
+    """Step 1 of a paste: put 'text' on the clipboard. Returns {text, previous, at} or None if that is
+    not possible (busy clipboard, or - outside emulators - an image/file we could not put back).
+    1.0.39: in an emulator this is done as soon as the translation arrives, while the Arabic is still
+    being erased, so the emulator's own clipboard is ready by the time we paste."""
     if not _IS_WINDOWS:
-        return False
+        return None
     previous = _get_clipboard_text()
     if previous is None and _clipboard_has_text():
         previous = _get_clipboard_text()            # it was busy: one more try
@@ -1400,18 +1687,37 @@ def _paste_text_via_clipboard(text: str, emulator: bool = False) -> bool:
         # In an emulator the clipboard often holds the emulator's own non-text data: paste anyway there.
         if (not emulator and previous is None and _user32.CountClipboardFormats() > 0
                 and not _clipboard_has_text()):
-            _paste_failed_reason[0] = "في الحافظة صورة أو ملف (مش نص)، فاتكتبت حرف حرف عشان منضيعهاش"
-            return False
+            _paste_failed_reason[0] = L("في الحافظة صورة أو ملف (مش نص)، فاتكتبت حرف حرف عشان منضيعهاش", "the clipboard holds an image or a file, so the text was typed instead to keep it")
+            return None
     except Exception:
         pass
+    _paste_generation[0] += 1                       # an older delayed restore must not touch the clipboard now
     if not _set_clipboard_text(text):
-        _paste_failed_reason[0] = "الحافظة كانت مشغولة من برنامج تاني (زي المحاكي)"
+        _paste_failed_reason[0] = L("الحافظة كانت مشغولة من برنامج تاني (زي المحاكي)", "the clipboard was busy in another program (e.g. the emulator)")
         if previous is not None:
             _set_clipboard_text(previous)
-        return False
-    _paste_generation[0] += 1
+        _paste_pending.update(text=None, previous=None)
+        return None
+    _paste_pending.update(text=text, previous=previous)
+    return {"text": text, "previous": previous, "at": time.monotonic()}
+
+
+def _paste_text_via_clipboard(text: str, emulator: bool = False, prepared: dict = None) -> bool:
+    """
+    Put 'text' on the clipboard (unless 'prepared' says it is already there), send Ctrl+V, then
+    restore the old clipboard TEXT. Returns False (and does nothing) if that is not possible, so the
+    caller types the text key-by-key instead.
+    In an emulator: wait a little before Ctrl+V and restore the old clipboard later, in the background.
+    """
+    if not prepared or prepared["text"] != text or _get_clipboard_text() != text:
+        prepared = _paste_prepare(text, emulator)
+        if prepared is None:
+            return False
+    previous = prepared["previous"]
     generation = _paste_generation[0]
-    time.sleep(EMULATOR_PASTE_WAIT if emulator else 0.05)
+    wait = (EMULATOR_PASTE_WAIT if emulator else 0.05) - (time.monotonic() - prepared["at"])
+    if wait > 0:
+        time.sleep(wait)
     keyboard.send(_KEYS_CTRL_V)
     _paste_pending.update(text=None, previous=None)
     if previous is None:
@@ -1484,65 +1790,6 @@ def _clear_translation_cache() -> int:
     return count
 
 
-# ---- Tone hotkey ----
-def _cycle_tone():
-    global _translation_tone
-    try:
-        index = TONE_ORDER.index(_translation_tone)
-    except ValueError:
-        index = -1
-    _translation_tone = TONE_ORDER[(index + 1) % len(TONE_ORDER)]
-    _save_config(translation_tone=_translation_tone)
-    _notify("Translation tone", f"Tone is now: {_translation_tone}", level="info")
-    _refresh_ui()
-
-
-def _on_tone_trigger_pressed():
-    if not _enabled:
-        return
-    _cycle_tone()
-
-
-def _register_tone_hotkey(key_combo: str) -> bool:
-    """Set (or, with an empty string, remove) the optional tone-switch hotkey."""
-    global _tone_hotkey_handle, _tone_trigger_key, _tone_trigger_components
-
-    key_combo = (key_combo or "").strip().lower()
-    if not key_combo:
-        if _tone_hotkey_handle is not None:
-            try:
-                keyboard.remove_hotkey(_tone_hotkey_handle)
-            except Exception:
-                pass
-        _tone_hotkey_handle = None
-        _tone_trigger_key = ""
-        _tone_trigger_components = set()
-        _save_config(tone_trigger_key="")
-        return True
-
-    parts = {p.strip() for p in key_combo.split("+")}
-    if parts.issubset({"ctrl", "alt", "shift", "windows"}):
-        return False
-    if parts in (_trigger_components, _popup_trigger_components, _select_trigger_components,
-                 _ocr_trigger_components):
-        return False
-    try:
-        new_handle = keyboard.add_hotkey(key_combo, _on_tone_trigger_pressed)
-    except Exception as e:
-        safe_print(f"[ERROR] Could not register tone hotkey '{key_combo}': {e}")
-        return False
-    if _tone_hotkey_handle is not None:
-        try:
-            keyboard.remove_hotkey(_tone_hotkey_handle)
-        except Exception:
-            pass
-    _tone_hotkey_handle = new_handle
-    _tone_trigger_key = key_combo
-    _tone_trigger_components = parts
-    _save_config(tone_trigger_key=key_combo)
-    return True
-
-
 # ---- "Translating..." indicator (small capsule above the typing spot) ----
 _working_win = None
 _working_label = None
@@ -1595,7 +1842,7 @@ def _init_working_indicator():
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         win.attributes("-alpha", 0.93)
-        label = tk.Label(win, text="جاري الترجمة", font=("Segoe UI", 9, "bold"),
+        label = tk.Label(win, text=L("جاري الترجمة", "Translating"), font=("Segoe UI", 9, "bold"),
                          fg="white", bg="#0f5d8c", padx=10, pady=3)
         label.pack()
         win.geometry("+-3000+-3000")   # show once off-screen to get a real HWND
@@ -1691,7 +1938,7 @@ def _working_hide_main(failed: bool):
         _working_active = False
         if failed and was_active:
             token = _working_token
-            _working_label.config(text="فشلت الترجمة", bg="#c0392b")
+            _working_label.config(text=L("فشلت الترجمة", "Translation failed"), bg="#c0392b")
 
             def _finish():
                 if token == _working_token and not _working_active:
@@ -1711,15 +1958,13 @@ def _play_soft_sound():
         pass
 
 
-def _working_show(text: str = "جاري الترجمة"):
+def _working_show(text: str = L("جاري الترجمة", "Translating")):
     """Thread-safe: show the indicator (called when a translation starts)."""
     global _working_failed
     _working_failed = False
     if not _indicator_enabled:
         return
     _ui_call(_working_show_main, text)
-    if _working_sound:
-        threading.Thread(target=_play_soft_sound, daemon=True).start()
 
 
 def _working_set_text(text: str):
@@ -1787,24 +2032,24 @@ def _fetch_openrouter_usage(base_url: str, api_key: str, model: str):
         remaining = limit - used_total
 
     if model.endswith(":free"):
-        status = "Free model (:free) - no cost, daily request limits apply"
+        status = L("موديل مجاني", "Free model - daily request limits apply")
     elif data.get("is_free_tier"):
-        status = "Free tier - no credits purchased yet"
+        status = L("مجاني، من غير رصيد", "Free tier - no credits yet")
     else:
-        status = "Paid"
+        status = L("مدفوع", "Paid")
 
     parts = []
     if used_today is not None:
-        parts.append(f"Used today {_fmt_usd(used_today)}")
+        parts.append(L(f"النهارده {_fmt_usd(used_today)}", f"Used today {_fmt_usd(used_today)}"))
     if used_total is not None:
-        parts.append(f"Total {_fmt_usd(used_total)}")
+        parts.append(L(f"الإجمالي {_fmt_usd(used_total)}", f"Total {_fmt_usd(used_total)}"))
 
     fraction_left = None
     if limit and limit > 0 and remaining is not None:
         fraction_left = max(0.0, min(1.0, remaining / limit))
-        parts.append(f"Left {_fmt_usd(remaining)} of {_fmt_usd(limit)} ({fraction_left * 100:.0f}%)")
+        parts.append(L(f"فاضل {_fmt_usd(remaining)} من {_fmt_usd(limit)} ({fraction_left * 100:.0f}%)", f"Left {_fmt_usd(remaining)} of {_fmt_usd(limit)} ({fraction_left * 100:.0f}%)"))
     else:
-        parts.append("no spending limit is set on this key")
+        parts.append(L("من غير حد للصرف", "no spending limit on this key"))
     return {"title": f"OpenRouter · {status}", "detail": "  ·  ".join(parts),
             "fraction_left": fraction_left}
 
@@ -1818,8 +2063,8 @@ def _fetch_deepl_usage(api_key: str):
         return None
     fraction_left = max(0.0, min(1.0, 1 - chars.count / chars.limit))
     return {
-        "title": "DeepL · characters",
-        "detail": f"Used {chars.count:,} of {chars.limit:,}  ·  Left {fraction_left * 100:.0f}%",
+        "title": L("DeepL · الحروف", "DeepL · characters"),
+        "detail": L(f"استخدمت {chars.count:,} من {chars.limit:,}  ·  فاضل {fraction_left * 100:.0f}%", f"Used {chars.count:,} of {chars.limit:,}  ·  Left {fraction_left * 100:.0f}%"),
         "fraction_left": fraction_left,
     }
 
@@ -2006,45 +2251,40 @@ def _diagnose(exc: Exception):
         return any(n in text for n in needles)
 
     if isinstance(exc, EngineLoadError):        # 1.0.36: show the real reason, not "pip install"
-        return (f"The selected engine could not start inside the program "
-                f"(المحرك مش راضي يشتغل).\nReal reason: {str(exc)[:400]}",
+        return (L(f"المحرك المختار مش راضي يشتغل جوه البرنامج.\nالسبب: {str(exc)[:400]}", f"The selected engine could not start inside the program.\nReason: {str(exc)[:400]}"),
                 "Pick another engine for now (Engine list), and send this message to the developer "
                 "so it can be fixed in the next update.",
                 ACTION_NONE)
 
     if isinstance(exc, TimeoutError) or has("timeout", "timed out"):
-        return ("The translation engine did not answer in time "
-                "(انتهت مهلة انتظار محرك الترجمة).",
+        return (L("محرك الترجمة اتأخر ومردش.", "The translation engine did not answer in time."),
                 f"Press 'Quick fix' to translate again, or pick a faster engine "
                 f"in Settings (current: {_translate_engine}).",
                 ACTION_RETRY)
 
     if has("http 402", "payment required", "insufficient credits", "insufficient_quota",
            "out of credits", "more credits", "requires more credits"):
-        return ("The AI account is out of credits (الرصيد خلص).",
+        return (L("رصيد حساب الذكاء الاصطناعي خلص.", "The AI account is out of credits."),
                 "Add credits to your AI provider account (for OpenRouter: "
                 "openrouter.ai/credits), then press 'Quick fix' to try again.",
                 ACTION_RETRY)
 
     if has("api key", "x-api-key", "unauthorized", "401", "403",
            "authentication", "permission_denied", "invalid_api_key"):
-        return ("The API key for the selected engine is missing, wrong or expired "
-                "(مفتاح الـ API غير صالح).",
+        return (L("مفتاح المحرك ناقص أو غلط أو منتهي.", "The key for the selected engine is missing, wrong or expired."),
                 "Open Settings and paste a valid key, or switch back to the free "
                 "'google' engine.",
                 ACTION_SETTINGS)
 
     if has("429", "rate limit", "rate_limit", "quota", "resource_exhausted",
            "too many requests", "insufficient", "billing", "credit"):
-        return ("The engine refused the request: rate limit or quota reached "
-                "(تجاوزت حد الاستخدام).",
+        return (L("المحرك رفض الطلب: وصلت لحد الاستخدام.", "The engine refused the request: a usage limit was reached."),
                 "Wait a few seconds and press 'Quick fix', or switch to another "
                 "engine in Settings.",
                 ACTION_RETRY)
 
     if isinstance(exc, (ImportError, ModuleNotFoundError)) or has("not installed", "no module named"):
-        return (f"A library needed by the selected engine is missing (مكتبة ناقصة).\n"
-                f"Real reason: {type(exc).__name__}: {str(exc)[:300]}",
+        return (L(f"في مكتبة ناقصة للمحرك المختار.\nالسبب: {type(exc).__name__}: {str(exc)[:300]}", f"A library needed by the selected engine is missing.\nReason: {type(exc).__name__}: {str(exc)[:300]}"),
                 ("Pick another engine for now and send this message to the developer."
                  if getattr(sys, "frozen", False) else
                  "Close the program and run:  pip install -r requirements.txt"),
@@ -2053,23 +2293,20 @@ def _diagnose(exc: Exception):
     if has("connection", "getaddrinfo", "max retries", "network", "ssl",
            "name or service", "temporary failure", "proxy", "unreachable",
            "refused", "reset by peer", "dns"):
-        return ("Could not reach the translation service - the network call failed "
-                "(مشكلة في الاتصال بالإنترنت).",
+        return (L("مقدرتش أوصل لخدمة الترجمة: مشكلة في النت.", "Could not reach the translation service: a network problem."),
                 "Check your internet / VPN, then press 'Quick fix' to try again.",
                 ACTION_RETRY)
 
     if has("access is denied", "administrator", "winerror 5", "permission denied"):
-        return ("Windows blocked the program from simulating or reading keys "
-                "(صلاحيات ناقصة).",
+        return (L("ويندوز منع البرنامج من قراية أو كتابة الكيبورد: صلاحيات ناقصة.", "Windows blocked the program from reading or typing keys: missing permissions."),
                 "Close it and run it again as Administrator - press 'Quick fix' "
                 "to restart now.",
                 ACTION_RESTART)
 
     if has("translatorerror", "region", "not supported", "unsupported",
            "expecting value", "jsondecode", "html", "captcha", "blocked"):
-        return (f"The '{_translate_engine}' engine returned something unusable - it is "
-                f"often region-blocked or temporarily down (المحرك رفض الطلب).",
-                "Switch the engine in Settings (google / bing / baidu), then try again.",
+        return (L(f"محرك {_translate_engine} رد بحاجة مش مفهومة. غالبًا واقف أو محجوب في بلدك.", f"The {_translate_engine} engine sent something unusable. It is probably down or blocked in your region."),
+                "Switch the engine in Settings (google / bing), then try again.",
                 ACTION_SETTINGS)
 
     return (f"Unexpected error: {type(exc).__name__}: {exc}",
@@ -2102,23 +2339,24 @@ def _report_problem(where: str, exc: Exception = None, cause: str = None,
             action = ACTION_RESTART
 
     _set_quick_fix(action, cause, quick_fix)
-    _notify(where, f"{cause}\n\nFix: {quick_fix}", level="error")
+    _notify(where, f"{T(cause)}\n\n{T(quick_fix)}", level="error")
     _log_event("ERROR", where, cause, quick_fix)
 
 
 def _report_warning(where: str, cause: str, quick_fix: str, action=ACTION_NONE):
     """A non-fatal notice (e.g. nothing was selected to translate)."""
     _set_quick_fix(action, cause, quick_fix)
-    _notify(where, f"{cause}\n\n{quick_fix}", level="warning")
+    _notify(where, f"{T(cause)}\n\n{T(quick_fix)}", level="warning")
     _log_event("WARN", where, cause, quick_fix)
 
 
-def _report_success(where: str, detail: str = ""):
-    """Clears the failure streak and reports a successful operation."""
+def _report_success(where: str, detail: str = "", waited: float = None):
+    """Clears the failure streak and reports a successful operation.
+    'waited' = seconds spent waiting for the engine (shown next to the translation)."""
     global _consecutive_failures
     _consecutive_failures = 0
     _set_quick_fix(ACTION_NONE)  # something just worked -> nothing left to fix
-    _log_event("OK", where, detail, "")
+    _log_event("OK", where, detail, "" if waited is None else f"waited {waited:.1f} s")
     _refresh_usage()  # at most once a minute
 
 
@@ -2162,7 +2400,7 @@ def _retry_last_job():
         _set_clipboard_text(result)
         _cache_store(_cache_key(job["text"], job["direction"]), result)  # replace an older cached answer
         _report_success("Retry succeeded", result)
-        _show_translation_popup(f"{result}\n\n(copied to clipboard - Ctrl+V to paste)")
+        _show_translation_popup(f"{result}\n\n" + L("(اتنسخت - الزقها بـ Ctrl+V)", "(copied - paste with Ctrl+V)"))
 
     threading.Thread(target=_worker, daemon=True).start()
 
@@ -2278,10 +2516,32 @@ _buffer_hwnd = 0   # the window the tracked sentence was typed in (for the game 
 
 def _note_buffer_window():
     global _buffer_hwnd
-    try:
-        _buffer_hwnd = int(_user32.GetForegroundWindow() or 0)
-    except Exception:
-        _buffer_hwnd = 0
+    _buffer_hwnd = _foreground_hwnd()
+
+
+# 1.0.39: what was typed belongs to the window it was typed in. Going to another window puts it aside;
+# coming back brings it back. So ALT+1 in S65 can no longer erase/type the sentence written in S50.
+_buffer_store = {}                 # hwnd -> (when, text)
+BUFFER_STORE_SECONDS = 1800
+
+
+def _sync_buffer_window():
+    """Make _buffer the text typed in the window that is in front now. Cheap: called on every key."""
+    global _buffer, _buffer_hwnd
+    hwnd = _foreground_hwnd()
+    if not hwnd or hwnd == _buffer_hwnd:
+        return
+    now = time.monotonic()
+    with _buffer_lock:
+        if _buffer and _buffer_hwnd:
+            _buffer_store[_buffer_hwnd] = (now, _buffer)
+        elif _buffer_hwnd:
+            _buffer_store.pop(_buffer_hwnd, None)
+        when, text = _buffer_store.pop(hwnd, (0.0, ""))
+        _buffer = text if now - when < BUFFER_STORE_SECONDS else ""
+        _buffer_hwnd = hwnd
+        while len(_buffer_store) > 20:
+            _buffer_store.pop(next(iter(_buffer_store)))
 
 
 def _on_key_event(event):
@@ -2327,12 +2587,14 @@ def _on_key_event(event):
     # the sentence - "عندي 25" became "عندي 5" and one Arabic letter was left behind.
     if any(_key_is_part_of_held_hotkey(name, combo) for combo in (
             _trigger_components, _popup_trigger_components,
-            _select_trigger_components, _tone_trigger_components, _ocr_trigger_components)):
+            _select_trigger_components, _ocr_trigger_components)):
         return
 
     # Other modifier keys alone: ignore, don't touch the buffer
     if name in MODIFIER_KEYS:
         return
+    _sync_buffer_window()
+    _typed_change_at[0] = time.monotonic()
 
     # Paste (Ctrl+V or Shift+Insert): keep the pasted text in the buffer instead
     # of treating it like any other shortcut. The V key's scan code is 47 on every
@@ -2347,7 +2609,14 @@ def _on_key_event(event):
         return
 
     # If Ctrl/Alt/Windows is held down, this is very likely a shortcut
-    # (Ctrl+C, Alt+Tab, Win+D, etc.), not normal typing - reset and skip
+    # (Ctrl+C, Alt+Tab, Win+D, etc.), not normal typing - reset and skip.
+    # 1.0.39: Alt+Tab / Win+... only change the window and Ctrl+C changes nothing: keep the sentence.
+    if name == "tab" and keyboard.is_pressed("alt"):
+        return
+    if keyboard.is_pressed("windows") and not keyboard.is_pressed("ctrl"):
+        return
+    if (name == "c" or scan_code == 46) and keyboard.is_pressed("ctrl"):
+        return
     if keyboard.is_pressed("ctrl") or keyboard.is_pressed("alt") or keyboard.is_pressed("windows"):
         with _buffer_lock:
             _buffer = ""
@@ -2394,7 +2663,10 @@ def _on_key_event(event):
         resolved_char = name
     else:
         resolved_char = _resolve_typed_char(scan_code, shift_pressed)
-    typed_char = resolved_char if len(resolved_char) == 1 else (name if len(name) == 1 else "")
+    # 1.0.39: the Arabic layout has keys that write TWO letters at once ("لا", "لأ", "لإ", "لآ").
+    # They used to be taken for a special key, which wiped the sentence written so far.
+    typed_char = next((c for c in (resolved_char, event.name or "")
+                       if len(c) == 1 or (2 <= len(c) <= 3 and all(_is_arabic_char(ch) for ch in c))), "")
 
     if DEBUG_MODE:
         safe_print(
@@ -2414,7 +2686,7 @@ def _on_key_event(event):
     if typed_char:
         _note_buffer_window()
         with _buffer_lock:
-            if _is_arabic_char(typed_char):
+            if _is_arabic_char(typed_char[0]):
                 _buffer += typed_char
             elif typed_char.isdigit() and (not _buffer or _buffer_is_number_prefix(_buffer)):
                 # FIX: a number typed BEFORE the Arabic words (e.g. "20 مليون")
@@ -2469,11 +2741,28 @@ def _on_key_event(event):
 # =========================================================================
 # Translation trigger and replacement
 # =========================================================================
+_hotkey_last = {}
+HOTKEY_REPEAT_SECONDS = 0.6
+
+
+def _hotkey_is_repeat(which: str) -> bool:
+    """1.0.39: Windows repeats a key that is held down, so ALT+1 held a little too long used to start
+    several translations on top of each other (and ALT+2 switched itself on and off)."""
+    now = time.monotonic()
+    last = _hotkey_last.get(which, -10.0)
+    _hotkey_last[which] = now
+    return now - last < HOTKEY_REPEAT_SECONDS
+
+
+_job_lock = threading.Lock()       # held while text is being replaced: one replacement at a time
+
+
 def _on_trigger_pressed():
     """Called by keyboard.add_hotkey() when the trigger key is pressed."""
-    if not _enabled:
+    if not _enabled or _hotkey_is_repeat("translate") or _job_lock.locked():
         return
     global _buffer
+    _sync_buffer_window()
     with _buffer_lock:
         typed_sentence = _buffer
         _buffer = ""
@@ -2501,7 +2790,7 @@ def _try_get_selection():
     previous = _get_clipboard_text()
     try:
         keyboard.send(_KEYS_CTRL_C)
-        time.sleep(0.15)  # give the foreground app time to write the clipboard
+        time.sleep(0.3 if _foreground_is_emulator() else 0.15)  # time for the app to write the clipboard
         current = _get_clipboard_text()
     except Exception:
         return None, previous, False
@@ -2612,18 +2901,101 @@ def _run_translation(sentence: str, direction: str = "ar-en",
 
 
 # -------------------------------------------------------------------
+# ---- 1.0.39: translate ahead - start while you are still in the chat box, before the key is pressed ----
+# When you stop typing Arabic for a moment in an emulator, the sentence is translated in the background.
+# Pressing the key then takes that answer (or waits only for the rest of it). Gemini only.
+_pretranslate_enabled = bool(_saved_config.get("pretranslate", True))
+PRETRANSLATE_PAUSE = 0.5             # seconds without typing before it starts
+PRETRANSLATE_MIN_GAP = 2.0           # at most one background request in this time
+PRETRANSLATE_KEEP = 180              # how long an unused answer stays useful
+_ahead_jobs = {}                     # cache key -> {"done": Event, "text": str or None, "at": monotonic}
+_ahead_lock = threading.Lock()
+_typed_change_at = [0.0]             # when the tracked sentence last changed
+_ahead_blocked_until = [0.0]
+
+
+def _translate_ahead(sentence: str, direction: str):
+    """Background: translate 'sentence' and keep the answer for _translate_cached. Never raises or reports."""
+    key = _cache_key(sentence, direction)
+    now = time.monotonic()
+    with _ahead_lock:
+        for old in [k for k, job in _ahead_jobs.items() if now - job["at"] > PRETRANSLATE_KEEP]:
+            _ahead_jobs.pop(old, None)
+        if key in _ahead_jobs:
+            return
+        job = _ahead_jobs[key] = {"done": threading.Event(), "text": None, "at": now}
+
+    def run():
+        try:
+            job["text"] = _run_translation(sentence, direction) or None
+            if job["text"]:
+                _cache_store(key, job["text"])
+        except Exception as e:
+            text = str(e).lower()
+            limited = any(word in text for word in ("429", "quota", "exhausted", "rate"))
+            _ahead_blocked_until[0] = time.monotonic() + (60 if limited else 10)
+            safe_print(f"[INFO] Translate-ahead skipped: {type(e).__name__}")
+        finally:
+            if not job["text"]:
+                with _ahead_lock:
+                    _ahead_jobs.pop(key, None)
+            job["done"].set()
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _translate_ahead_loop():
+    """Watches the sentence being typed; one small check ten times a second."""
+    last_text, last_start = "", -10.0
+    while True:
+        time.sleep(0.1)
+        try:
+            now = time.monotonic()
+            if (not _pretranslate_enabled or not _enabled or _busy or _translate_engine != "gemini"
+                    or not _gemini_api_key or now < _ahead_blocked_until[0]
+                    or now - _typed_change_at[0] < PRETRANSLATE_PAUSE
+                    or now - _typed_change_at[0] > 10 or now - last_start < PRETRANSLATE_MIN_GAP):
+                continue
+            text = _buffer.strip()
+            if (text == last_text or len(text) < 4 or not ARABIC_CHAR_PATTERN.search(text)
+                    or not _foreground_is_emulator()):
+                continue
+            last_text, last_start = text, now
+            direction = f"ar-{_target_language}"
+            if _cache_lookup(_cache_key(text, direction)) is None:
+                _translate_ahead(text, direction)
+        except Exception:
+            pass
+
+
 def _translate_cached(sentence: str, direction: str = "ar-en") -> str:
-    """The remembered translation if there is one, otherwise ask the engine (and remember it).
-    1.0.38: no fallback engine any more - a failure is reported right away."""
+    """The remembered translation if there is one, then the one already on its way, otherwise ask the
+    engine (and remember it). 1.0.38: no fallback engine any more - a failure is reported right away."""
+    sentence = sentence.strip()
     cache_key = _cache_key(sentence, direction)
     cached = _cache_lookup(cache_key)
     if cached is not None:
         safe_print("[INFO] Using the remembered (cached) translation - no engine call made.")
         return cached
+    with _ahead_lock:
+        job = _ahead_jobs.pop(cache_key, None)
+    if job is not None and time.monotonic() - job["at"] <= PRETRANSLATE_KEEP:
+        job["done"].wait(TRANSLATION_TIMEOUT_SECONDS)
+        if job["text"]:
+            safe_print("[INFO] Using the translation that was started while you were typing.")
+            return job["text"]
     result = _run_translation(sentence, direction)
     if result:
         _cache_store(cache_key, result)
     return result
+
+
+def _paste_over_selection(text: str, previous_clipboard):
+    """Paste over the selected text, then put the old clipboard back. 1.0.39: through the same path as typed
+    text, so an emulator gets the time it needs and does not paste the OLD clipboard."""
+    _restore_clipboard(previous_clipboard)          # (Ctrl+C had put the selection there)
+    if not _paste_text_via_clipboard(text, emulator=_foreground_is_emulator()):
+        keyboard.write(text, delay=DESKTOP_KEY_DELAY)
 
 
 def _translate_selection(sentence: str, previous_clipboard):
@@ -2640,7 +3012,9 @@ def _translate_selection(sentence: str, previous_clipboard):
     _remember_job("selection", sentence, direction)
     _working_show()
     try:
+        asked = time.monotonic()
         translated_text = _translate_cached(sentence, direction)
+        waited = time.monotonic() - asked
     except Exception as e:
         safe_print(f"[ERROR] Translation failed: {e}")
         _report_problem("Translation failed (selected text)", exc=e)
@@ -2659,15 +3033,13 @@ def _translate_selection(sentence: str, previous_clipboard):
         _restore_clipboard(previous_clipboard)
         return
 
-    _set_clipboard_text(translated_text)
-    time.sleep(0.05)
-    keyboard.send(_KEYS_CTRL_V)
-    time.sleep(0.05)
-    _restore_clipboard(previous_clipboard)
+    _paste_over_selection(translated_text, previous_clipboard)
 
     safe_print(f"[OK] Replaced selection with: {translated_text}")
+    if _foreground_is_emulator():
+        _share_translation(_foreground_hwnd(), sentence, translated_text)
     globals()["_last_replace_ok"] = True
-    _report_success("Selection translated", translated_text)
+    _report_success("Selection translated", translated_text, waited)
 
 
 def _translate_selection_auto_direction(sentence: str, previous_clipboard):
@@ -2685,7 +3057,9 @@ def _translate_selection_auto_direction(sentence: str, previous_clipboard):
     _remember_job("select", sentence, direction)
     _working_show()
     try:
+        asked = time.monotonic()
         translated_text = _translate_cached(sentence, direction)
+        waited = time.monotonic() - asked
     except Exception as e:
         safe_print(f"[ERROR] Select-translate failed: {e}")
         _report_problem("Select-translate failed", exc=e)
@@ -2704,24 +3078,30 @@ def _translate_selection_auto_direction(sentence: str, previous_clipboard):
         _restore_clipboard(previous_clipboard)
         return
 
-    _set_clipboard_text(translated_text)
-    time.sleep(0.05)
-    keyboard.send(_KEYS_CTRL_V)
-    time.sleep(0.05)
-    _restore_clipboard(previous_clipboard)
+    _paste_over_selection(translated_text, previous_clipboard)
 
     safe_print(f"[OK] Select-translate replaced selection with: {translated_text}")
-    _report_success("Select-translate", translated_text)
+    _report_success("Select-translate", translated_text, waited)
 
 
 def _on_select_trigger_pressed():
     """Called by keyboard.add_hotkey() when the Select-translate key is pressed."""
-    if not _enabled:
+    if not _enabled or _hotkey_is_repeat("select"):
         return
     threading.Thread(target=_handle_select_trigger, daemon=True).start()
 
 
 def _handle_select_trigger():
+    """One replacement at a time (see _handle_select_trigger_inner)."""
+    if not _job_lock.acquire(blocking=False):
+        return
+    try:
+        _handle_select_trigger_inner()
+    finally:
+        _job_lock.release()
+
+
+def _handle_select_trigger_inner():
     """
     Runs on the Select-translate hotkey. Grabs whatever is currently
     selected with the mouse (or keyboard) in the foreground app via a
@@ -2763,11 +3143,7 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
     backspace-then-retype approach (there's no "selection" to paste
     over here, since this text was typed, not selected).
 
-    The delay between each simulated keypress comes from the current
-    typing-speed profile (_key_delay - see TYPING_SPEED_PRESETS and
-    the Settings window): faster profiles feel snappier in normal
-    apps, but games/emulators that drop fast synthetic input need the
-    slower "safe" profile to avoid dropped or scrambled characters.
+    Emulators drop fast simulated keys, so they get slower ones.
     """
     global _last_replace_ok
     _last_replace_ok = False
@@ -2777,35 +3153,36 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
     _append_log_to_file("INFO", "Captured sentence", f"{len(arabic_sentence)} chars, app={app_name or '?'}", "")
     _working_show()
 
-    # Typing speed can differ per program (e.g. 'safe' in BlueStacks).
     app_lower = (app_name or "").lower()
+    target_hwnd = _foreground_hwnd()
     is_emulator = _foreground_is_emulator() or app_lower in EMULATOR_EXES
-    speed_profile = _effective_speed_profile(app_name)
-    if is_emulator and app_lower not in _app_speed_rules:
-        speed_profile = "safe"          # emulators always get the slow, reliable typing
-    key_delay = TYPING_SPEED_PRESETS[speed_profile]
-    mode = _erase_mode
-    if DEBUG_MODE:
-        safe_print(f"[DEBUG] target app={app_name!r} speed={speed_profile} delay={key_delay} erase={mode}")
 
     # 1.0.38: ask the engine and erase the Arabic AT THE SAME TIME (the erasing no longer waits for
     # the network). If the translation then fails, the Arabic is put back, so nothing is lost.
     result = {}
 
     def _ask():
+        asked = time.monotonic()
         try:
             result["text"] = _translate_cached(arabic_sentence, direction)
         except Exception as e:
             result["error"] = e
+            return
+        result["waited"] = time.monotonic() - asked
+        if is_emulator and result["text"]:
+            try:
+                result["prepared"] = _paste_prepare(result["text"], emulator=True)
+            except Exception:
+                pass                    # _put_text does it again the normal way
 
     worker = threading.Thread(target=_ask, daemon=True)
     worker.start()
-    _erase_text(arabic_sentence, mode, is_emulator, key_delay)
+    _erase_text(arabic_sentence, is_emulator)
     worker.join()
 
     translated_text = result.get("text")
     if "error" in result or not translated_text:
-        _put_text(arabic_sentence, mode, is_emulator, key_delay, speed_profile)   # give the Arabic back
+        _put_text(arabic_sentence, is_emulator)   # give the Arabic back
         if "error" in result:
             safe_print(f"[ERROR] Translation failed: {result['error']}")
             _report_problem("Translation failed (typed text)", exc=result["error"])
@@ -2820,12 +3197,14 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
             )
         return
 
-    _working_set_text("جاري الكتابة")
-    _put_text(translated_text, mode, is_emulator, key_delay, speed_profile)
+    _working_set_text(L("جاري الكتابة", "Writing"))
+    _put_text(translated_text, is_emulator, prepared=result.get("prepared"))
+    if is_emulator:
+        _share_translation(target_hwnd, arabic_sentence, translated_text)
 
     safe_print(f"[OK] Replaced with: {translated_text}")
     _last_replace_ok = True
-    _report_success("Typed text translated", translated_text)
+    _report_success("Typed text translated", translated_text, result.get("waited"))
 
 
 def _wait_modifiers_released(limit: float = 0.5):
@@ -2842,51 +3221,52 @@ def _wait_modifiers_released(limit: float = 0.5):
         time.sleep(0.01)
 
 
-def _erase_text(text: str, mode: str, is_emulator: bool, key_delay: float):
-    """Erase 'text', which was just typed in the focused box, with the chosen method."""
+def _erase_text(text: str, is_emulator: bool):
+    """Erase 'text', which was just typed in the focused box: exactly one Backspace per character.
+    That never touches anything else (an @mention, older text) and works in every program; it happens
+    while the translation is on its way, so it costs no time."""
     _wait_modifiers_released()
-    slow = max(key_delay, EMULATOR_BACKSPACE_DELAY) if is_emulator else key_delay
-    if is_emulator:
-        mode = "char"        # 1.0.38: emulators drop/ignore Ctrl+Backspace and Ctrl+A - only plain Backspace is sure
-    if mode == "fast":
-        # Select the whole box and delete it (also removes an @mention or anything else in it).
-        keyboard.send(_KEYS_CTRL_A)
-        time.sleep(0.08 if is_emulator else 0.05)
+    delay = EMULATOR_ERASE_DELAYS[_emulator_erase_speed] if is_emulator else DESKTOP_KEY_DELAY
+    for _ in range(len(text) + (EMULATOR_EXTRA_BACKSPACES if is_emulator else 0)):
         keyboard.send(_KEYS_BACKSPACE)
-        time.sleep(0.08 if is_emulator else 0.03)
-    elif mode == "word":
-        # One Ctrl+Backspace per space-separated word that was typed. Never more: an extra one
-        # would eat an @mention that the game put before the text.
-        for _ in range(len(text.split())):
-            keyboard.send(_KEYS_CTRL_BACKSPACE)
-            time.sleep(max(slow, 0.02))
-        time.sleep(0.05)
-    else:
-        # The old way: exactly one Backspace per typed character (slow in emulators, never extra).
-        for _ in range(len(text) + (EMULATOR_EXTRA_BACKSPACES if is_emulator else 0)):
-            keyboard.send(_KEYS_BACKSPACE)
-            time.sleep(slow)
-        time.sleep(0.1 if is_emulator else 0.02)
+        time.sleep(delay)
+    time.sleep(0.1 if is_emulator else 0.02)
 
 
-def _put_text(text: str, mode: str, is_emulator: bool, key_delay: float, speed_profile: str = "normal"):
-    """Put 'text' at the cursor: pasted in one go, except in the old 'حرف حرف' mode (typed)."""
-    if mode == "char" and not is_emulator:
-        pasted = False
-        if speed_profile != "safe" and _paste_threshold > 0 and len(text) > _paste_threshold:
-            pasted = _paste_text_via_clipboard(text, emulator=is_emulator)
-        if not pasted:
-            keyboard.write(text, delay=key_delay)
-        return
+def _put_text(text: str, is_emulator: bool, prepared: dict = None):
+    """Paste 'text' at the cursor in one go; type it only if pasting is impossible."""
     _paste_failed_reason[0] = ""
-    if not _paste_text_via_clipboard(text, emulator=is_emulator):   # e.g. an image on the clipboard: type it
-        reason = _paste_failed_reason[0] or "مش معروف"
+    if not _paste_text_via_clipboard(text, emulator=is_emulator, prepared=prepared):   # e.g. an image: type it
+        reason = _paste_failed_reason[0] or L("مش معروف", "unknown")
         safe_print(f"[WARNING] Paste failed ({reason}) - typing the text key by key instead.")
         _append_log_to_file("WARN", "Paste failed - typed instead", reason, "")
-        keyboard.write(text, delay=key_delay)
+        keyboard.write(text, delay=EMULATOR_KEY_DELAY if is_emulator else DESKTOP_KEY_DELAY)
+
+
+def _translate_typed_or_keep(sentence: str, app_name: str):
+    """Translate what was typed. If that fails the Arabic is back in the box: remember it, so pressing the
+    key again works and the guard still protects it."""
+    global _buffer
+    hwnd = _foreground_hwnd()
+    _translate_typed_buffer(sentence, app_name)
+    if not _last_replace_ok and _foreground_hwnd() == hwnd:
+        _sync_buffer_window()
+        with _buffer_lock:
+            if not _buffer:
+                _buffer = sentence
 
 
 def _handle_trigger(typed_sentence: str):
+    """One replacement at a time (see _handle_trigger_inner)."""
+    if not _job_lock.acquire(blocking=False):
+        return
+    try:
+        _handle_trigger_inner(typed_sentence)
+    finally:
+        _job_lock.release()
+
+
+def _handle_trigger_inner(typed_sentence: str):
     """
     Runs on trigger key press. Prefers a MOUSE-SELECTED sentence over
     the typed buffer (see _try_get_selection); falls back to whatever
@@ -2896,6 +3276,11 @@ def _handle_trigger(typed_sentence: str):
     _busy = True
     try:
         target_app = _get_foreground_process_name()  # who we are typing into
+        if (typed_sentence and ARABIC_CHAR_PATTERN.search(typed_sentence)
+                and (_foreground_is_emulator() or (target_app or "").lower() in EMULATOR_EXES)):
+            # 1.0.39: Arabic was just typed in an emulator - no need to ask "is something selected?" first.
+            _translate_typed_or_keep(typed_sentence, target_app)
+            return
         selected_sentence, previous_clipboard, clipboard_changed = _try_get_selection()
 
         if selected_sentence and ARABIC_CHAR_PATTERN.search(selected_sentence):
@@ -2908,7 +3293,7 @@ def _handle_trigger(typed_sentence: str):
             _restore_clipboard(previous_clipboard)
 
         if typed_sentence and ARABIC_CHAR_PATTERN.search(typed_sentence):
-            _translate_typed_buffer(typed_sentence, target_app)
+            _translate_typed_or_keep(typed_sentence, target_app)
         else:
             # Diagnostic message: this tells us WHY nothing happened.
             if not typed_sentence and not selected_sentence:
@@ -2956,7 +3341,7 @@ _popup_watcher_stop_event = threading.Event()
 
 def _on_popup_trigger_pressed():
     """Called by keyboard.add_hotkey() when the popup-trigger key is pressed - TOGGLES auto EN->AR popup mode on/off."""
-    if not _enabled:
+    if not _enabled or _hotkey_is_repeat("popup"):
         return
     _toggle_popup_auto_mode()
 
@@ -3015,15 +3400,16 @@ def _popup_watcher_loop():
 
 
 def _auto_translate_and_popup(english_text: str):
-    """Translate 'english_text' to Arabic and show it in the popup. Never touches the clipboard."""
-    global _busy
-    _busy = True
+    """Translate 'english_text' to Arabic and show it in the popup. Never touches the clipboard or the
+    keyboard, so (1.0.39) it does not set _busy: letters you type meanwhile are no longer missed."""
     try:
         # 1.0.28: the copied text may be in ANY language - let the engine detect it.
         direction = "auto-ar"
         _remember_job("popup", english_text, direction)
         try:
+            asked = time.monotonic()
             translated_text = _translate_cached(english_text, direction=direction)
+            waited = time.monotonic() - asked
         except Exception as e:
             safe_print(f"[ERROR] Translation failed: {e}")
             _report_problem("Auto-popup translation failed", exc=e)
@@ -3037,63 +3423,212 @@ def _auto_translate_and_popup(english_text: str):
             )
             return
         safe_print(f"[OK] Auto popup translation: {translated_text}")
-        _report_success("Auto-popup translation", translated_text)
+        _report_success("Auto-popup translation", translated_text, waited)
         _show_translation_popup(translated_text)
-    finally:
-        time.sleep(0.05)
-        _busy = False
+    except Exception as e:
+        safe_print(f"[ERROR] Auto popup: {e}")
 
 
-def _show_translation_popup(arabic_text: str, duration_ms: int = 9000):
-    """
-    Show a small, borderless, always-on-top popup near the mouse
-    cursor with the Arabic translation, and auto-close it after
-    'duration_ms' (or on click).
+# ---- 1.0.39: the translation box - ONE box that can be dragged anywhere, remembers its place, shows the
+# last 1-3 translations and disappears after the chosen time (or never) ----
+POPUP_HIDE_CHOICES = {5: L("بعد 5 ثواني", "After 5 seconds"), 9: L("بعد 9 ثواني", "After 9 seconds"),
+                      20: L("بعد 20 ثانية", "After 20 seconds"), 0: L("ميختفيش", "Never")}
+_popup_hide_after = _saved_config.get("popup_hide_after", 9)
+if _popup_hide_after not in POPUP_HIDE_CHOICES:
+    _popup_hide_after = 9
+_popup_count = _saved_config.get("popup_count", 1)
+if _popup_count not in (1, 2, 3):
+    _popup_count = 1
+_popup_movable = bool(_saved_config.get("popup_movable", True))   # False = always next to the mouse, as before
+_popup_place = _saved_config.get("popup_place")          # [x, y] chosen by dragging; None = next to the mouse
+if not (isinstance(_popup_place, list) and len(_popup_place) == 2 and all(isinstance(v, int) for v in _popup_place)):
+    _popup_place = None
+_popup_box = {"win": None, "body": None, "items": []}    # items: {"text", "until" (None = stays)}
+_POPUP_BG = "#1f1f1f"
 
-    This used to create its own throwaway tk.Tk() inside a background
-    thread. Now that the program owns a real main window, there is
-    exactly ONE Tk root and it lives on the main thread, so this call
-    is forwarded there through the UI queue (Tk is not thread-safe).
-    """
-    _ui_call(_show_translation_popup_on_main_thread, arabic_text, duration_ms)
+
+def _show_translation_popup(text: str):
+    """Show 'text' in the translation box. Safe from any thread."""
+    _ui_call(_show_translation_popup_on_main_thread, text)
 
 
-def _show_translation_popup_on_main_thread(arabic_text: str, duration_ms: int = 9000):
-    """Actual popup construction - only ever runs on the Tk main thread."""
-    try:
-        win = tk.Toplevel(_root)
-        win.overrideredirect(True)   # no title bar / window borders
-        win.attributes("-topmost", True)
+def _popup_screen_clamp(x: int, y: int, w: int, h: int) -> tuple:
+    """Keep the box on the screens (all of them, when there is more than one)."""
+    left, top, width, height = 0, 0, _root.winfo_screenwidth(), _root.winfo_screenheight()
+    if _IS_WINDOWS:
         try:
-            win.attributes("-alpha", 0.96)
+            metrics = ctypes.windll.user32.GetSystemMetrics
+            left, top, width, height = metrics(76), metrics(77), metrics(78), metrics(79)
         except Exception:
             pass
+    return (min(max(int(x), left), max(left, left + width - w)),
+            min(max(int(y), top), max(top, top + height - h)))
 
-        frame = tk.Frame(win, bg="#1f1f1f", highlightbackground="#444", highlightthickness=1)
-        frame.pack()
 
-        tk.Label(
-            frame, text=arabic_text, font=("Segoe UI", 12), fg="white", bg="#1f1f1f",
-            justify="right", anchor="e", wraplength=360, padx=14, pady=10,
-        ).pack()
-        tk.Label(
-            frame, text="(click to dismiss)", font=("Arial", 7), fg="#888", bg="#1f1f1f",
-        ).pack(pady=(0, 6))
+def _popup_close():
+    win, _popup_box["win"] = _popup_box["win"], None
+    _popup_box["items"] = []
+    try:
+        if win is not None:
+            win.destroy()
+    except tk.TclError:
+        pass
 
-        win.update_idletasks()
 
-        # Position near the current mouse cursor, kept on-screen
-        mouse_x, mouse_y = win.winfo_pointerx(), win.winfo_pointery()
-        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
-        x = min(max(mouse_x - w // 2, 0), max(win.winfo_screenwidth() - w, 0))
-        y = min(mouse_y + 20, max(win.winfo_screenheight() - h, 0))
-        win.geometry(f"{w}x{h}+{x}+{y}")
+def _popup_remove(item):
+    if item in _popup_box["items"]:
+        _popup_box["items"].remove(item)
+    if _popup_box["items"]:
+        _popup_fill()
+    else:
+        _popup_close()
 
-        win.after(duration_ms, win.destroy)
-        for widget in (win, frame):
-            widget.bind("<Button-1>", lambda e: win.destroy())
+
+def _popup_to_mouse():
+    """Right-click > 'back next to the mouse': forget the chosen place."""
+    global _popup_place
+    _popup_place = None
+    _save_config(popup_place=None)
+
+
+def _show_translation_popup_on_main_thread(text: str):
+    """Tk main thread only."""
+    try:
+        until = time.monotonic() + _popup_hide_after if _popup_hide_after else None
+        _popup_box["items"].append({"text": text, "until": until})
+        del _popup_box["items"][:-_popup_count]
+        win = _popup_box["win"]
+        if win is None or not win.winfo_exists():
+            _popup_create()
+        _popup_fill(place=True)
     except Exception as e:
         safe_print(f"[ERROR] Could not show translation popup: {e}")
+
+
+def _popup_create():
+    win = tk.Toplevel(_root)
+    _popup_box["win"] = win
+    _theme_skip.add(str(win))
+    win.withdraw()
+    win.overrideredirect(True)
+    win.attributes("-topmost", True)
+    try:
+        win.attributes("-alpha", 0.96)
+    except tk.TclError:
+        pass
+    frame = tk.Frame(win, bg=_POPUP_BG, highlightbackground="#444", highlightthickness=1)
+    frame.pack(fill="both", expand=True)
+    close = tk.Label(frame, text="✕", font=("Segoe UI", 9), fg="#888", bg=_POPUP_BG, cursor="hand2", padx=7, pady=4)
+    close.pack(side=END, anchor="n")
+    close.bind("<Button-1>", lambda e: _popup_close())
+    close.bind("<Enter>", lambda e: close.config(fg="white"))
+    close.bind("<Leave>", lambda e: close.config(fg="#888"))
+    body = tk.Frame(frame, bg=_POPUP_BG)
+    body.pack(side=START, fill="both", expand=True)
+    _popup_box["body"] = body
+    drag = {"dx": 0, "dy": 0, "from": (0, 0), "moved": False}
+
+    def press(e):
+        drag.update(dx=e.x_root - win.winfo_x(), dy=e.y_root - win.winfo_y(), moved=False)
+        drag["from"] = (e.x_root, e.y_root)
+
+    def motion(e):
+        if not _popup_movable:
+            return
+        if abs(e.x_root - drag["from"][0]) + abs(e.y_root - drag["from"][1]) > 4:
+            drag["moved"] = True
+        if drag["moved"]:
+            x, y = _popup_screen_clamp(e.x_root - drag["dx"], e.y_root - drag["dy"], win.winfo_width(),
+                                       win.winfo_height())
+            win.geometry(f"+{x}+{y}")
+            drag["at"] = [x, y]
+
+    def release(_event, item=None):
+        global _popup_place
+        if drag["moved"]:
+            _popup_place = drag["at"]
+            _save_config(popup_place=_popup_place)
+        elif item is not None:
+            _popup_remove(item)                 # a plain click closes that translation
+        elif item is None:
+            _popup_close()
+
+    def menu(e, item=None):
+        choices = tk.Menu(win, tearoff=0)
+        if item is not None:
+            choices.add_command(label=L("انسخ الترجمة", "Copy the translation"),
+                                command=lambda: _set_clipboard_text(item["text"]))
+        if _popup_movable and _popup_place:
+            choices.add_command(label=L("ارجع جنب الماوس", "Back next to the mouse"), command=_popup_to_mouse)
+        choices.add_command(label=L("اقفل", "Close"), command=_popup_close)
+        try:
+            choices.tk_popup(e.x_root, e.y_root)
+        finally:
+            choices.grab_release()
+
+    def attach(widget, item=None):
+        widget.bind("<ButtonPress-1>", press)
+        widget.bind("<B1-Motion>", motion)
+        widget.bind("<ButtonRelease-1>", lambda e: release(e, item))
+        widget.bind("<Button-3>", lambda e: menu(e, item))
+
+    _popup_box["attach"] = attach
+    attach(frame)
+    attach(body)
+
+    def tick():
+        try:
+            if _popup_box["win"] is not win or not win.winfo_exists():
+                return
+            now = time.monotonic()
+            px, py = win.winfo_pointerxy()
+            inside = (win.winfo_x() <= px < win.winfo_x() + win.winfo_width()
+                      and win.winfo_y() <= py < win.winfo_y() + win.winfo_height())
+            for item in list(_popup_box["items"]):
+                if item["until"] is None:
+                    continue
+                if inside:                      # being read: wait
+                    item["until"] = max(item["until"], now + 1.5)
+                elif now >= item["until"]:
+                    _popup_remove(item)
+            win.after(250, tick)
+        except tk.TclError:
+            pass
+    win.after(250, tick)
+
+
+def _popup_fill(place: bool = False):
+    """Draw the translations (newest at the bottom) and put the box in its place."""
+    win, body = _popup_box["win"], _popup_box["body"]
+    for child in body.winfo_children():
+        child.destroy()
+    for index, item in enumerate(_popup_box["items"]):
+        if index:
+            line = tk.Frame(body, height=1, bg="#444")
+            line.pack(fill="x", padx=10)
+        newest = index == len(_popup_box["items"]) - 1
+        rtl = bool(_AR_RE.search(item["text"]))
+        label = tk.Label(body, text=_bidi(_wrap(item["text"], ("Segoe UI", 12), 360)), font=("Segoe UI", 12),
+                         fg="white" if newest else "#a8a8a8", bg=_POPUP_BG, justify="right" if rtl else "left",
+                         anchor="e" if rtl else "w", padx=14, pady=9,
+                         cursor="fleur" if _popup_movable else "hand2")
+        label.pack(fill="x")
+        _popup_box["attach"](label, item)
+    win.update_idletasks()
+    w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    if _popup_movable and _popup_place:
+        x, y = _popup_place
+    elif place:
+        mouse_x, mouse_y = win.winfo_pointerxy()
+        x, y = mouse_x - w // 2, mouse_y + 20
+    else:
+        x, y = win.winfo_x(), win.winfo_y()
+    x, y = _popup_screen_clamp(x, y, w, h)
+    win.geometry(f"{w}x{h}+{x}+{y}")
+    if not win.winfo_viewable():
+        win.deiconify()
+        _work_no_activate(win)                  # never takes the keyboard away from the game
+    win.lift()
 
 
 _LANG_NAMES = {"ar": "Arabic", **TARGET_LANGUAGE_CODE_TO_NAME}
@@ -3222,12 +3757,30 @@ _ai_last_contact = [0.0]
 AI_WARMUP_IDLE_SECONDS = 45
 
 
+AI_KEEPALIVE_SECONDS = 180
+
+
+def _keep_connections_open(sdk_client):
+    """1.0.39: the HTTP library inside the Gemini / Claude packages drops a connection after 5 idle seconds,
+    so nearly every translation still opened a new one. Keep it for minutes instead."""
+    for owner in (getattr(sdk_client, "_api_client", None), sdk_client):
+        for name in ("_httpx_client", "_client"):
+            http = getattr(owner, name, None)
+            transports = [getattr(http, "_transport", None)] + list((getattr(http, "_mounts", None) or {}).values())
+            for transport in transports:
+                pool = getattr(transport, "_pool", None)
+                if pool is not None and hasattr(pool, "_keepalive_expiry"):
+                    pool._keepalive_expiry = AI_KEEPALIVE_SECONDS
+    return sdk_client
+
+
 def _claude_client():
     key = ("claude", _claude_api_key)
     with _ai_clients_lock:
         client = _ai_clients.get(key)
         if client is None:
-            client = Anthropic(api_key=_claude_api_key, timeout=TRANSLATION_TIMEOUT_SECONDS)
+            client = _keep_connections_open(Anthropic(api_key=_claude_api_key,
+                                                      timeout=TRANSLATION_TIMEOUT_SECONDS))
             _ai_clients[key] = client
     return client
 
@@ -3237,7 +3790,7 @@ def _gemini_client():
     with _ai_clients_lock:
         client = _ai_clients.get(key)
         if client is None:
-            client = genai.Client(api_key=_gemini_api_key)
+            client = _keep_connections_open(genai.Client(api_key=_gemini_api_key))
             _ai_clients[key] = client
     return client
 
@@ -3462,7 +4015,7 @@ def _test_custom_provider_connection(base_url: str, api_key: str, model: str):
     """
     base_url = base_url.strip().rstrip("/")
     if not base_url or not model:
-        return False, "Base URL و Model لازم يتملوا الأول."
+        return False, L("Base URL و Model لازم يتملوا الأول.", "Fill in the Base URL and the model first.")
 
     body = json.dumps({
         "model": model,
@@ -3479,7 +4032,7 @@ def _test_custom_provider_connection(base_url: str, api_key: str, model: str):
         with urllib.request.urlopen(request, timeout=TEST_CONNECTION_TIMEOUT_SECONDS) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
         payload["choices"][0]["message"]["content"]  # confirms the response shape is right
-        return True, "شغال - الاتصال والرد تمام."
+        return True, L("شغال - الاتصال والرد تمام.", "Works - the connection and the answer are fine.")
     except urllib.error.HTTPError as e:
         detail = ""
         try:
@@ -3488,9 +4041,9 @@ def _test_custom_provider_connection(base_url: str, api_key: str, model: str):
             pass
         return False, f"HTTP {e.code} {e.reason} - {detail}"
     except urllib.error.URLError as e:
-        return False, f"تعذر الوصول لـ {base_url}: {e.reason}"
+        return False, L(f"تعذر الوصول لـ {base_url}: {e.reason}", f"Could not reach {base_url}: {e.reason}")
     except (KeyError, IndexError, TypeError):
-        return False, "الرد وصل لكن شكله مش OpenAI-compatible."
+        return False, L("الرد وصل لكن شكله مش OpenAI-compatible.", "An answer came, but not in the OpenAI-compatible form.")
     except Exception as e:
         return False, str(e)
 
@@ -3505,7 +4058,7 @@ def _fetch_custom_provider_models(base_url: str, api_key: str):
     """
     base_url = base_url.strip().rstrip("/")
     if not base_url:
-        return False, "اكتب الـ Base URL الأول."
+        return False, L("اكتب الـ Base URL الأول.", "Fill in the Base URL first.")
 
     headers = {}
     if api_key:
@@ -3516,7 +4069,7 @@ def _fetch_custom_provider_models(base_url: str, api_key: str):
             payload = json.loads(resp.read().decode("utf-8"))
         ids = sorted({item.get("id", "") for item in payload.get("data", []) if item.get("id")})
         if not ids:
-            return False, "السيرفر رد، لكن مفيهوش موديلات في الرد."
+            return False, L("السيرفر رد، لكن مفيهوش موديلات في الرد.", "The server answered, but listed no models.")
         return True, ids
     except urllib.error.HTTPError as e:
         detail = ""
@@ -3526,7 +4079,7 @@ def _fetch_custom_provider_models(base_url: str, api_key: str):
             pass
         return False, f"HTTP {e.code} {e.reason} - {detail}"
     except urllib.error.URLError as e:
-        return False, f"تعذر الوصول لـ {base_url}: {e.reason}"
+        return False, L(f"تعذر الوصول لـ {base_url}: {e.reason}", f"Could not reach {base_url}: {e.reason}")
     except Exception as e:
         return False, str(e)
 
@@ -3785,290 +4338,200 @@ def _register_select_hotkey(key_combo: str) -> bool:
 # opens a plain-Arabic explanation of what that setting does and how to
 # use it - nothing else in the program is affected, the button only ever
 # shows a message box.
-SETTINGS_HELP = {
-    "enabled": (
-        "Enabled - تشغيل / إيقاف",
-        "لما تكون متفعّلة، البرنامج بيراقب الكيبورد ومستني مفتاح الترجمة.\n\n"
-        "لو قفلتها، البرنامج بيفضل شغال بس مش هيترجم ولا هيتابع أي كتابة — "
-        "مفيدة لو بتلعب لعبة أو بتكتب حاجة مش عايز البرنامج يتدخل فيها.\n\n"
-        "تقدر تفتحها وتقفلها كمان من الزرار اللي في النافذة الرئيسية أو من "
-        "الأيقونة اللي جنب الساعة."
-    ),
-    "startup": (
-        "Start with Windows - يفتح مع الويندوز",
-        "لو علّمت عليها، البرنامج هيفتح لوحده كل مرة تدخل على الويندوز، "
-        "من غير ما تشغّله بإيدك.\n\n"
-        "بيتسجل باسم المستخدم بتاعك بس (HKEY_CURRENT_USER) فمش محتاج صلاحيات "
-        "مدير، ولو شِلت العلامة بيتمسح فورًا.\n\n"
-        "ملحوظة: لو البرنامج محتاج يشتغل كـ Administrator عشان يقرا الكيبورد، "
-        "الفتح التلقائي ده هيفتحه بصلاحيات عادية."
-    ),
-    "trigger": (
-        "Trigger key - مفتاح الترجمة (عربي ← إنجليزي)",
-        "ده المفتاح اللي بتدوس عليه بعد ما تكتب أو تظلّل جملة عربية، فيمسحها "
-        "ويكتب مكانها الترجمة الإنجليزية.\n\n"
-        "طريقة الاستخدام:\n"
-        "١) اكتب الجملة العربية عادي في أي برنامج، أو ظلّلها بالماوس.\n"
-        "٢) دوس المفتاح ده.\n"
-        "٣) استنى أقل من ثانية وهتلاقي الترجمة اتكتبت مكانها.\n\n"
-        "تقدر تختار من القايمة (F1 لحد F12، Alt+رقم، Scroll Lock) أو تكتب "
-        "تركيبة بنفسك زي ctrl+alt+space.\n\n"
-        "اختار مفتاح مش مستخدم في برامج تانية، ومتستخدمش Ctrl/Alt/Shift "
-        "لوحدهم لأن الويندوز حاجزهم لنفسه."
-    ),
-    "popup": (
-        "Auto-popup key - مفتاح البوب-أب (إنجليزي ← عربي)",
-        "المفتاح ده شغّال كمفتاح تبديل (on/off) مش ترجمة مرة واحدة.\n\n"
-        "لما تدوس عليه مرة، الوضع بيتفعّل: أي نص إنجليزي تنسخه بعد كده "
-        "(Ctrl+C أو كليك يمين ← Copy) هتظهر ترجمته العربية في نافذة صغيرة "
-        "جنب الماوس، من غير ما تدوس أي حاجة تانية.\n\n"
-        "دوس عليه تاني عشان توقّف الوضع ده.\n\n"
-        "لازم يكون مفتاح مختلف عن مفتاح الترجمة اللي فوق."
-    ),
-    "select": (
-        "Select-translate key - ترجمة النص المحدد بالماوس",
-        "مفتاح مستقل تمامًا عن مفتاح الترجمة العادي (F3) ومفتاح البوب-أب.\n\n"
-        "طريقة الاستخدام:\n"
-        "١) ظلّل أي نص بالماوس في أي برنامج - عربي أو إنجليزي.\n"
-        "٢) دوس المفتاح ده.\n"
-        "٣) النص هيتبدل فورًا بترجمته في نفس المكان.\n\n"
-        "الاتجاه (عربي←إنجليزي أو العكس) بيتحدد تلقائيًا من محتوى النص "
-        "نفسه - مش محتاج تختاره.\n\n"
-        "ده منفصل تمامًا عن الطريقة القديمة (تكتب ثم تدوس F3) - الاتنين "
-        "شغالين جنب بعض من غير ما يأثروا على بعض."
-    ),
-    "speed": (
-        "Typing speed - سرعة كتابة الترجمة",
-        "بتحدد المدة بين كل حرف والتاني وهو بيكتب الترجمة:\n\n"
-        "• turbo — أسرع حاجة، مناسب للمتصفحات وبرامج الكتابة العادية.\n"
-        "• normal — الوضع الافتراضي، متوازن ومناسب لمعظم الحالات.\n"
-        "• safe — أبطأ بس أضمن، استخدمه مع الألعاب والمحاكيات زي BlueStacks "
-        "أو MSI App Player لأنها بتبلع الحروف السريعة وتطلع الكلام ناقص أو "
-        "مبعثر.\n\n"
-        "لو لاحظت إن في حروف بتضيع من الترجمة، نزّل السرعة خطوة."
-    ),
-    "arabic_style": (
-        "العربي - فصحى ولا عامية",
-        "لما البرنامج يترجم لعربي (نافذة الترجمة ALT+2، أو نص إنجليزي محدد)، يكتبه إزاي:\n\n"
-        "• عامية مصرية — زي ما صاحبك بيشرحلك الرسالة.\n"
-        "• عربي فصحى — فصحى بسيطة وواضحة.\n\n"
-        "بيشتغل مع Gemini و Claude والمحرك المخصص. المحركات المجانية (google وغيرها) "
-        "بتطلّع فصحى دايمًا."
-    ),
-    "erase_mode": (
-        "المسح واللصق",
-        "بعد ما الترجمة تجهز، البرنامج بيمسح العربي اللي كتبته ويحط الترجمة مكانه:\n\n"
-        "• بالكلمة — يمسح كلمة كلمة (Ctrl+Backspace) ويلصق الترجمة مرة واحدة. سريع "
-        "ومش بيمسح المنشن (@اسم).\n"
-        "• سريعة — يحدد الخانة كلها ويمسحها (Ctrl+A) ويلصق. الأسرع، بس بيمسح أي حاجة "
-        "في الخانة زي المنشن، وبعض المحاكيات مبتقبلهاش.\n"
-        "• حرف حرف — الطريقة القديمة: يمسح حرف حرف ويكتب الترجمة حرف حرف. بطيئة بس مضمونة.\n\n"
-        "في المحاكيات (BlueStacks و MEmu وغيرهم): المسح دايمًا حرف حرف لأنه الوحيد المضمون هناك، "
-        "والترجمة بتتلصق مرة واحدة. المسح بيحصل وانت مستني الترجمة."
-    ),
-    "target_language": (
-        "Target language - لغة الترجمة",
-        "الأصل: البرنامج بيترجم من وإلى الإنجليزي بس. الإعداد ده بيخليك "
-        "تختار أي لغة تانية بدل الإنجليزي، وكل حاجة في البرنامج بتتظبط "
-        "عليها تلقائيًا:\n\n"
-        "• مفتاح الترجمة (F3) هيترجم العربي اللي بتكتبه/تظلّله للغة "
-        "اللي اخترتها هنا بدل الإنجليزي.\n"
-        "• مفتاح البوب-أب هيترجم أي نص تنسخه من اللغة دي للعربي.\n"
-        "• مفتاح Select-translate هيكتشف الاتجاه تلقائيًا برضه، عربي "
-        "↔ اللغة اللي اخترتها.\n\n"
-        "ملحوظة: مش كل محرك بيدعم كل اللغات - لو محرك 'deepl' مثلًا "
-        "مبيدعمش اللغة اللي اخترتها، هتوصلك رسالة خطأ واضحة؛ جرّب "
-        "'google' أو 'claude' أو 'gemini' بدالها."
-    ),
-    "engine": (
-        "Translation engine - محرك الترجمة",
-        "المحرك اللي بيترجم فعليًا:\n\n"
-        "• google / bing / baidu — مجانية ومن غير أي مفتاح، والأسرع عمومًا. "
-        "google هو الافتراضي والأنسب لمعظم الناس.\n"
-        "• argos — بيشتغل أوفلاين بعد التحميل، جودته أقل.\n"
-        "• claude / gemini — أدق وأفهم للسياق والعامية، بس بتحتاج مفتاح API "
-        "بتاعك وبتتحاسب على كل ترجمة (مبلغ صغير جدًا).\n"
-        "• deepl — دقة عالية ومفيها باقة مجانية، بتحتاج مفتاح API بتاعك.\n"
-        "• custom — أي مزوّد AI تاني تحبه (OpenAI, OpenRouter, Groq...)، "
-        "بتضيفه بنفسك من غير ما نغيّر الكود.\n\n"
-        "لو محرك وقع أو اتحجب في بلدك، جرّب غيره من هنا — ده أول حل تجربه لما "
-        "تيجي رسالة إن المحرك رفض الطلب."
-    ),
-    "claude_key": (
-        "Claude API key",
-        "مطلوب بس لو اخترت المحرك 'claude'، وسايبه فاضي لو بتستخدم "
-        "google أو bing.\n\n"
-        "طريقة الحصول عليه:\n"
-        "١) دوس زرار 'Get API key' جنب الخانة — هيفتحلك موقع Anthropic.\n"
-        "٢) سجّل دخول واعمل مفتاح جديد وانسخه.\n"
-        "٣) الزقه هنا ودوس Apply.\n\n"
-        "المفتاح بيتخزن على جهازك بس في الملف:\n" + CONFIG_FILE_PATH + "\n\n"
-        "متشاركوش مع حد، وأي حد معاه المفتاح يقدر يستهلك رصيدك."
-    ),
-    "gemini_key": (
-        "Gemini API key",
-        "نفس فكرة مفتاح Claude، بس للمحرك 'gemini' من جوجل.\n\n"
-        "دوس 'Get API key' عشان يفتحلك aistudio.google.com، اعمل مفتاح، "
-        "والزقه هنا ودوس Apply.\n\n"
-        "بيتخزن على جهازك بس في:\n" + CONFIG_FILE_PATH
-    ),
-    "deepl_key": (
-        "DeepL API key",
-        "مطلوب بس لو اخترت المحرك 'deepl'.\n\n"
-        "دوس 'Get API key' عشان يفتحلك deepl.com، سجّل دخول وانسخ المفتاح "
-        "من صفحة 'API Keys & Limits'، والزقه هنا ودوس Apply.\n\n"
-        "مفتاح الباقة المجانية (Free) بيشتغل بنفس الطريقة بالظبط.\n\n"
-        "بيتخزن على جهازك بس في:\n" + CONFIG_FILE_PATH
-    ),
-    "custom_engine": (
-        "Custom AI provider - أي ذكاء اصطناعي",
-        "المحرك ده بيخليك تضيف أي مزوّد AI بيتكلم بنفس شكل API بتاع "
-        "OpenAI (وأغلبهم كده: OpenAI نفسها، OpenRouter، Groq، DeepSeek، "
-        "Mistral، وحتى موديل شغال على جهازك زي Ollama)، من غير ما تلمس "
-        "الكود خالص.\n\n"
-        "لكل مزوّد محتاج تحفظله 3 حاجات:\n"
-        "١) Base URL - عنوان السيرفر بتاع المزوّد.\n"
-        "٢) API key - مفتاحك عندهم.\n"
-        "٣) Model - اسم الموديل اللي عايز تستخدمه.\n\n"
-        "دوس '+ Add' عشان تضيف مزوّد جديد، أو اختار واحد محفوظ من القايمة. "
-        "تقدر تحفظ أكتر من مزوّد وتبدّل بينهم وقت ما تحب.\n\n"
-        "كل البيانات دي بتتخزن على جهازك بس في:\n" + CONFIG_FILE_PATH
-    ),
-}
+SETTINGS_HELP = {key: (L(*title), L(*body)) for key, (title, body) in {
+    "startup": (("يفتح مع ويندوز", "Start with Windows"), (
+        "البرنامج يفتح لوحده كل مرة تفتح الجهاز.",
+        "The program opens by itself every time you start the computer.")),
+    "trigger": (("ترجم اللي كتبته", "Translate what I typed"), (
+        "اكتب الجملة عربي في أي برنامج ودوس الاختصار ده: العربي يتمسح والترجمة تتحط مكانه.\n"
+        "تقدر تكتب اختصار من عندك زي ctrl+alt+space.",
+        "Type a sentence in Arabic anywhere and press this key: the Arabic is replaced by the translation.\n"
+        "You can also type your own key, e.g. ctrl+alt+space.")),
+    "popup": (("ترجمة أي حاجة أنسخها", "Translate anything I copy"), (
+        "دوسة تشغّله ودوسة تقفله. وهو شغال، أي كلام تنسخه بأي لغة تظهر ترجمته العربي جنب الماوس.",
+        "Press to turn on, press again to turn off. While on, any text you copy, in any language, "
+        "shows its Arabic translation next to the mouse.")),
+    "select": (("ترجم النص المحدد", "Translate the selected text"), (
+        "حدد أي كلام بالماوس ودوس الاختصار: يتترجم مكانه. عربي للغة الترجمة، وأي لغة تانية لعربي.",
+        "Select any text with the mouse and press this key: it is translated in place. Arabic goes to your "
+        "language, anything else goes to Arabic.")),
+    "ocr": (("نسخ كلام من الشاشة", "Copy text from the screen"), (
+        "دوس الاختصار، وحدد بالماوس الحتة اللي فيها الكلام: يتنسخ وتلصقه في أي مكان. من غير نت.\n"
+        "لو الكلام عربي، لازم قارئ العربي يكون متثبت في ويندوز.",
+        "Press the key and drag a box around the text: it is copied. Works offline.\n"
+        "For Arabic text, Windows' Arabic text reader must be installed.")),
+    "engine": (("المحرك", "Engine"), (
+        "• gemini و claude: أحسن ترجمة وبيفهموا العامية، ومحتاجين مفتاح.\n"
+        "• google و bing: مجاني ومن غير مفتاح.\n"
+        "• deepl: دقيق ومحتاج مفتاح.\n"
+        "• custom: أي مزوّد تاني تضيفه بنفسك.",
+        "• gemini and claude: the best translation, understand slang, need a key.\n"
+        "• google and bing: free, no key.\n"
+        "• deepl: accurate, needs a key.\n"
+        "• custom: any other provider you add yourself.")),
+    "claude_key": (("مفتاح Claude", "Claude key"), (
+        "دوس «هات مفتاح»، اعمل مفتاح وانسخه والزقه هنا، وبعدين دوس حفظ.\nبيتحفظ على جهازك بس. متديهوش لحد.",
+        "Press 'Get a key', create one, paste it here and press Save.\nIt is kept on your computer only. Never share it.")),
+    "gemini_key": (("مفتاح Gemini", "Gemini key"), (
+        "دوس «هات مفتاح»، اعمل مفتاح وانسخه والزقه هنا، وبعدين دوس حفظ.\nبيتحفظ على جهازك بس. متديهوش لحد.",
+        "Press 'Get a key', create one, paste it here and press Save.\nIt is kept on your computer only. Never share it.")),
+    "deepl_key": (("مفتاح DeepL", "DeepL key"), (
+        "دوس «هات مفتاح»، سجّل دخول وانسخ المفتاح والزقه هنا، وبعدين دوس حفظ.\nبيتحفظ على جهازك بس.",
+        "Press 'Get a key', sign in, copy the key, paste it here and press Save.\nIt is kept on your computer only.")),
+    "custom_engine": (("مزوّد ذكاء اصطناعي", "AI provider"), (
+        "أي خدمة بتتكلم بشكل OpenAI: OpenRouter, Groq, DeepSeek, Ollama...\n"
+        "محتاجة 3 حاجات: العنوان (Base URL) والمفتاح واسم الموديل.",
+        "Any service that speaks the OpenAI format: OpenRouter, Groq, DeepSeek, Ollama...\n"
+        "It needs three things: the Base URL, the key and the model name.")),
+    "cache": (("تذكّر الترجمات", "Remember translations"), (
+        "الجملة اللي اتترجمت قبل كده ترجع فورًا من غير ما تصرف رصيد. بتتمسح لما البرنامج يقفل.",
+        "A sentence translated before comes back at once and costs nothing. Forgotten when the program closes.")),
+    "pretranslate": (("ترجمة مسبقة", "Translate ahead"), (
+        "لما تقف عن الكتابة لحظة في المحاكي، البرنامج يترجم الجملة في الخلفية، فتلاقيها جاهزة لما تدوس الاختصار.\n"
+        "مع Gemini بس. بيستهلك طلبات أكتر، والكلام بيتبعت لجوجل حتى لو مدوستش الاختصار.",
+        "When you pause while typing in the emulator, the sentence is translated in the background, so it is ready "
+        "when you press the key.\nGemini only. It uses more requests, and the text is sent to Google even if you "
+        "never press the key.")),
+    "popup_box": (("مربع الترجمة", "The translation box"), (
+        "المربع الأسود اللي بيظهر فيه ترجمة الكلام اللي بتنسخه.\n"
+        "كليك يمين عليه: انسخ أو اقفل. ولو الماوس فوقه مش هيختفي.",
+        "The black box with the translation of the text you copy.\n"
+        "Right-click it to copy or close. It does not disappear while the mouse is over it.")),
+    "popup_movable": (("تحريك مربع الترجمة", "Movable translation box"), (
+        "مفتوح: اسحب المربع لأي مكان وكل ترجمة تظهر فيه.\nمقفول: المربع يظهر جنب الماوس دايمًا.",
+        "On: drag the box anywhere and every translation shows there.\nOff: the box always shows next to the mouse.")),
+    "tone": (("الأسلوب", "Tone"), (
+        "شكل كلامك وهو طالع:\n"
+        "• عادي\n• رسمي: للشغل\n• ودّي: مع الأصحاب\n• جيمر: gg, ty, rn\n• شارع: yo, bro, no cap\n"
+        "بيشتغل مع Gemini و Claude والمحرك المخصص.",
+        "How your messages sound:\n"
+        "• normal\n• formal: for work\n• casual: with friends\n• gamer: gg, ty, rn\n• street: yo, bro, no cap\n"
+        "Works with Gemini, Claude and the custom engine.")),
+    "target_language": (("لغة الترجمة", "Translate to"), (
+        "اللغة اللي كلامك العربي بيتحول ليها.",
+        "The language your Arabic is translated into.")),
+    "arabic_style": (("العربي", "Arabic style"), (
+        "لما البرنامج يترجم لعربي، يكتبه عامية مصرية ولا فصحى.\n"
+        "بيشتغل مع Gemini و Claude والمحرك المخصص. المجاني بيطلّع فصحى دايمًا.",
+        "When translating into Arabic: Egyptian or formal Arabic.\n"
+        "Works with Gemini, Claude and the custom engine. The free engines always give formal Arabic.")),
+    "indicator": (("علامة جاري الترجمة", "The 'Translating...' capsule"), (
+        "علامة صغيرة تظهر وقت الترجمة عشان متكتبش قبل ما تخلص. بتحمرّ لو الترجمة فشلت.",
+        "A small sign shown while translating, so you wait before typing. It turns red if it fails.")),
+    "guard_block": (("منع إرسال العربي", "Block sending Arabic"), (
+        "لو دوست Enter أو سهم الإرسال والكلام لسه عربي، الرسالة مش هتتبعت: البرنامج يترجمها، "
+        "وبعدين تدوس Enter تاني.",
+        "If you press Enter or the send arrow while the text is still Arabic, it is not sent: the program "
+        "translates it, then you press Enter again.")),
+    "emulator_erase_speed": (("سرعة المسح", "Erase speed"), (
+        "سرعة مسح العربي في المحاكي قبل لصق الترجمة.\nلو «سريع» ساب حروف عربي في الخانة، رجّعه «عادي».",
+        "How fast the Arabic is erased in the emulator before the translation is pasted.\n"
+        "If 'Fast' leaves Arabic letters behind, go back to 'Normal'.")),
+    "guard_apps": (("برامج تانية", "Other programs"), (
+        "البرامج اللي بيتمنع فيها إرسال العربي. المحاكيات اللي البرنامج بيتعرف عليها داخلة لوحدها.",
+        "The programs where sending Arabic is blocked. Recognised emulators are always included.")),
+}.items()}
 
 
-SETTINGS_HELP.update({
-    "tone": (
-        "Tone - نبرة الترجمة",
-        "بتحدد أسلوب الترجمة اللي الذكاء الاصطناعي هيستخدمه:\n\n"
-        "• normal: عادي وطبيعي.\n"
-        "• formal: رسمي ومحترم (للإيميلات والشغل).\n"
-        "• casual: عامية وودّية (للشات مع الأصحاب).\n"
-        "• gamer: أسلوب لاعبين في شات الألعاب (pls, ty, gg, rn, afk...).\n"
-        "• street: لغة الشارع الأمريكي (yo, bro, fam, ngl, fr, no cap, bet...).\n"
-        "• street+gamer: خليط بين لغة الشارع ولغة الجيمرز (yo bro, gg, rn, fr...).\n\n"
-        "street و street+gamer عمرهم ما بيزوّدوا شتايم من عندهم، وبيحافظوا على "
-        "المعنى والأرقام زي ما هي.\n\n"
-        "بتأثر على Claude وGemini والـ custom بس. جوجل وDeepL مش بياخدوا "
-        "تعليمات فمش هيتأثروا.\n\n"
-        "تقدر كمان تحط مفتاح سريع (مثلاً ctrl+alt+t) تبدّل بيه بين النبرات "
-        "من غير ما تفتح الإعدادات. سيبه فاضي لو مش عايزه."
-    ),
-    "cache": (
-        "Cache - ذاكرة الترجمات",
-        "الجملة اللي اتترجمت قبل كده (بنفس المحرك والنبرة واللغة) بتيجي "
-        "فوراً من غير ما تصرف رصيد.\n\n"
-        "بتتحفظ في ذاكرة البرنامج بس وبتتمسح لما تقفله، ومفيش حاجة بتتكتب "
-        "في أي ملف.\n\n"
-        "لو ترجمة طلعت مش حلوة، دوس Quick fix / Retry وهو بيجيب ترجمة جديدة "
-        "ويحدّث الذاكرة."
-    ),
-    "indicator": (
-        "Indicator - أيقونة جاري الترجمة",
-        "كبسولة صغيرة بتظهر فوق مكان الكتابة وقت الترجمة والكتابة، معناها: "
-        "استنى ومتكتبش لسه.\n\n"
-        "في البرامج اللي بتبيّن مكان المؤشر (زي Notepad) بتظهر فوقه. في "
-        "المتصفحات وتيليجرام وأغلب البرامج الحديثة مش بتبيّنه، فبتظهر جنب "
-        "الماوس.\n\n"
-        "بتختفي لوحدها، وبتحمرّ لثانية لو الترجمة فشلت، ومش بتاخد الفوكس "
-        "ولا بتمنع الضغط من تحتها.\n\n"
-        "الصوت اختياري ومقفول من الأول."
-    ),
-    "paste_threshold": (
-        "Paste for long text - لصق الجمل الطويلة",
-        "الترجمة اللي أطول من الرقم ده بتتلصق مرة واحدة (Ctrl+V) بدل ما "
-        "تتكتب حرف حرف: أسرع وأضمن.\n\n"
-        "الـ clipboard بتاعك بيرجع زي ما كان بعدها (النص بس). الجمل الأقصر "
-        "بتتكتب حرف حرف زي الأول.\n\n"
-        "0 = دايماً كتابة حرف حرف.\n\n"
-        "اللصق مش بيشتغل في السرعة safe (زي BlueStacks)، ولا لو الـ clipboard "
-        "فيه صورة أو ملفات، وفي الحالتين البرنامج بيكتب حرف حرف."
-    ),
-    "app_speed": (
-        "Per-app speed - سرعة الكتابة لكل برنامج",
-        "اكتب اسم البرنامج وسرعته، سطر لكل برنامج، مثال:\n\n"
-        "hd-player.exe = safe\n"
-        "chrome.exe = turbo\n\n"
-        "السرعات: turbo / normal / safe.\n\n"
-        "اسم البرنامج هتلاقيه في Task Manager > Details. أي برنامج مش في "
-        "القايمة بيستخدم السرعة العامة اللي في الشاشة الرئيسية (Typing speed)."
-    ),
-    "ocr": (
-        "Copy text from screen - نسخ كلام من الشاشة",
-        "دوس الزرار ده (Alt+4 من الأول)، الشاشة هتغمق شوية، حدد بالماوس الحتة "
-        "اللي فيها الكلام. البرنامج هيقرا الكلام اللي فيها ويحطه في الـ Clipboard، "
-        "وتلصقه بـ Ctrl+V في أي مكان.\n\n"
-        "Esc أو كليك يمين يلغي.\n\n"
-        "البرنامج بيستخدم قارئ النصوص المدمج في ويندوز: من غير نت وببلاش.\n\n"
-        "الإنجليزي شغال على أي ويندوز. العربي محتاج قارئ العربي يكون متسطب: "
-        "Settings > Time & language > Language > العربي > Optional features > "
-        "Optical character recognition (مرة واحدة بس)."
-    ),
-    "guard_block": (
-        "Block Arabic - منع إرسال العربي",
-        "في البرامج اللي متعلّم عليها تحت (المحاكي من الأول): لو دوست Enter أو "
-        "ضغطت على سهم الإرسال الأخضر والكلام اللي كتبته لسه عربي ومترجمتوش، "
-        "الرسالة مش هتتبعت.\n\n"
-        "هتسمع صوت تنبيه، والبرنامج هيترجم الكلام لوحده ويكتب الترجمة مكانه. "
-        "بص عليها ودوس Enter تاني عشان تتبعت.\n\n"
-        "لو الترجمة فشلت (مثلاً النت قاطع) الإرسال يفضل ممنوع.\n\n"
-        "الرسالة اللي اتمنعت مش بتتعد في \"يلا نشتغل\".\n\n"
-        "البرنامج بيعرف إن الكلام عربي من اللي كتبته بالكيبورد (أو لصقته "
-        "بـ Ctrl+V). لصق بالماوس (كليك يمين) مش بيتعرف."
-    ),
-    "guard_clear": (
-        "Clear the box - امسح الخانة كلها",
-        "قبل ما البرنامج يكتب الترجمة، بيحدد خانة الكتابة كلها (Ctrl+A) "
-        "ويمسحها، بدل ما يمسح حرف حرف.\n\n"
-        "كده عمره ما هيسيب حرف عربي مهما حصل. بس لو كان في الخانة كلام "
-        "قبل الجملة اللي بتترجمها، هيتمسح هو كمان.\n\n"
-        "بيشتغل بس في البرامج اللي متعلّم عليها تحت."
-    ),
-    "guard_apps": (
-        "Programs - البرامج",
-        "الخيارين اللي فوق بيشتغلوا بس في البرامج دي.\n\n"
-        "لو المحاكي بتاعك مش في القايمة، اكتب اسمه في الخانة (اسم الـ .exe "
-        "هتلاقيه في Task Manager > Details)، ولو أكتر من واحد افصل بينهم "
-        "بفاصلة."
-    ),
-})
+def _tooltip(widget, text):
+    """A small explanation that appears when the mouse rests on 'widget' (instead of the old '؟' buttons)."""
+    state = {"job": None, "win": None}
+
+    def show():
+        state["job"] = None
+        try:
+            pal = _THEMES[_theme_name]
+            tip = tk.Toplevel(widget)
+            state["win"] = tip
+            _theme_skip.add(str(tip))
+            tip.overrideredirect(True)
+            tip.attributes("-topmost", True)
+            tip.configure(bg=pal["border"])
+            body = text() if callable(text) else text
+            tk.Label(tip, text=_wrap(body, ("Segoe UI", 9), 330), font=("Segoe UI", 9), bg=pal["field"],
+                     fg=pal["fg"], justify=START, padx=10, pady=7).pack(padx=1, pady=1)
+            tip.update_idletasks()
+            w, h = tip.winfo_reqwidth(), tip.winfo_reqheight()
+            x = widget.winfo_rootx() + (widget.winfo_width() - w if UI_RTL else 0)
+            y = widget.winfo_rooty() + widget.winfo_height() + 6
+            if y + h > tip.winfo_screenheight() - 10:
+                y = widget.winfo_rooty() - h - 6
+            tip.geometry(f"+{max(4, min(x, tip.winfo_screenwidth() - w - 4))}+{max(4, y)}")
+        except tk.TclError:
+            pass
+
+    def enter(_event=None):
+        if state["job"] is None and state["win"] is None:
+            state["job"] = widget.after(450, show)
+
+    def leave(_event=None):
+        try:
+            if state["job"] is not None:
+                widget.after_cancel(state["job"])
+            if state["win"] is not None:
+                state["win"].destroy()
+        except tk.TclError:
+            pass
+        state["job"] = state["win"] = None
+
+    for name, handler in (("<Enter>", enter), ("<Leave>", leave), ("<ButtonPress>", leave), ("<Destroy>", leave)):
+        widget.bind(name, handler, add="+")
 
 
-def _show_setting_help(key: str):
-    """Show the plain-Arabic explanation of one setting."""
-    title, body = SETTINGS_HELP.get(key, (key, "مفيش شرح متاح للإعداد ده."))
-    try:
-        messagebox.showinfo(title, body, parent=_settings_window)
-    except Exception:
-        # A missing/closed parent should never stop the help from showing
-        messagebox.showinfo(title, body)
+def _help_text(key: str) -> str:
+    title, body = SETTINGS_HELP.get(key, ("", ""))
+    return body
 
 
-def _help_button(parent, key: str):
-    """The small '؟' button that opens the explanation for 'key'."""
-    return tk.Button(
-        parent, text="؟", width=2, font=("Segoe UI", 9, "bold"),
-        fg="#0f5d8c", relief="groove", cursor="hand2",
-        command=lambda: _show_setting_help(key),
-    )
+class _Switch(tk.Canvas):
+    """A small on/off switch tied to a BooleanVar."""
+
+    def __init__(self, parent, variable, command=None):
+        super().__init__(parent, width=42, height=22, highlightthickness=0, borderwidth=0, cursor="hand2")
+        self._theme_role = "plain"
+        self.variable, self.command = variable, command
+        self.bind("<Button-1>", self._click)
+        self._trace = variable.trace_add("write", lambda *_a: self._draw())
+        self._draw()
+
+    def _click(self, _event=None):
+        self.variable.set(not self.variable.get())
+        if self.command:
+            self.command()
+
+    def _draw(self):
+        try:
+            on = bool(self.variable.get())
+            self.delete("all")
+            color = "#2e9e5b" if on else "#8a8f98"
+            self.create_oval(0, 0, 21, 21, fill=color, outline=color)
+            self.create_oval(20, 0, 41, 21, fill=color, outline=color)
+            self.create_rectangle(10, 0, 31, 21, fill=color, outline=color)
+            at_right = on != UI_RTL
+            x = 23 if at_right else 3
+            self.create_oval(x, 3, x + 15, 18, fill="white", outline="white")
+        except tk.TclError:
+            pass
 
 
-def _setting_row(win, key: str, padding: dict):
-    """
-    A horizontal row that holds one setting's label (or checkbox) on the
-    left and its '؟' help button on the right. Returns the frame so the
-    caller packs the actual widget into it.
-    """
-    row = tk.Frame(win)
-    row.pack(fill="x", **padding)
-    _help_button(row, key).pack(side="right")
+def _setting_line(parent, text: str, help_key: str = "", line: bool = True):
+    """One setting: its name at the start of the line; the caller packs the control at the end (side=END)."""
+    if line and parent.winfo_children():
+        tk.Frame(parent, height=1).pack(fill="x", padx=16)
+    row = tk.Frame(parent)
+    row.pack(fill="x", padx=16, pady=9)
+    label = tk.Label(row, text=text, font=("Segoe UI", 10, "bold"), justify=START, anchor=START_ANCHOR)
+    label.pack(side=START)
+    if help_key:
+        _tooltip(label, lambda: _help_text(help_key))
     return row
 
 
-def _make_scrollable_tab(notebook, window, text: str):
+def _make_scrollable_tab(notebook, window, text: str, first: bool = False):
     """
     Add a tab to 'notebook' whose content scrolls vertically (mouse wheel
     works while that tab is open). Returns the inner frame to pack into.
+    The scrollbar only appears when the content does not fit.
     """
     outer = tk.Frame(notebook)
     canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0)
@@ -4076,30 +4539,49 @@ def _make_scrollable_tab(notebook, window, text: str):
     scrollbar = tk.Scrollbar(outer, orient="vertical", command=canvas.yview)
     inner = tk.Frame(canvas)
     inner_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-    inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
-    canvas.bind("<Configure>", lambda e: canvas.itemconfigure(inner_id, width=e.width))
+
+    def fits():
+        return inner.winfo_reqheight() <= canvas.winfo_height()
+
+    def refresh(_event=None):
+        canvas.configure(scrollregion=(0, 0, canvas.winfo_width(), max(inner.winfo_reqheight(), 1)))
+        if fits():
+            scrollbar.pack_forget()
+            canvas.yview_moveto(0)
+        elif not scrollbar.winfo_manager():
+            scrollbar.pack(side=END, fill="y", before=canvas)
+
+    inner.bind("<Configure>", refresh)
+    canvas.bind("<Configure>", lambda e: (canvas.itemconfigure(inner_id, width=e.width), refresh()))
     canvas.configure(yscrollcommand=scrollbar.set)
-    scrollbar.pack(side="right", fill="y")
     canvas.pack(side="left", fill="both", expand=True)
 
     def _on_wheel(event):
         try:
-            if notebook.select() == str(outer):
+            if notebook.select() == str(outer) and not fits():
                 canvas.yview_scroll(int(-event.delta / 120), "units")
         except tk.TclError:
             pass
 
     window.bind("<MouseWheel>", _on_wheel, add="+")
-    notebook.add(outer, text=text)
+    if UI_RTL and notebook.tabs():
+        notebook.insert(0, outer, text=text)       # Arabic: the first tab is the one on the right
+    else:
+        notebook.add(outer, text=text)
+    if first:
+        window.after_idle(lambda: notebook.select(outer))
     return inner
 
 
 def _add_picked_emulator(ident, parent) -> bool:
     """Ask for a name, then save the picked window in "my emulators". True if it was saved."""
-    from tkinter import simpledialog
+    if (ident.get("exe") or "").lower() in SYSTEM_EXES:
+        messagebox.showwarning(L("محاكياتي", "My emulators"), L("دي نافذة من ويندوز نفسه مش محاكي.\n"
+                                           "دوس على الزرار تاني، وبعدين دوس على نافذة المحاكي.", "This window belongs to Windows itself, it is not an emulator.\nPress the button again, then click the emulator window."), parent=parent)
+        return False
     default_name = ident.get("title") or ident.get("exe") or "Emulator"
-    name = simpledialog.askstring("اسم المحاكي", "اكتب اسم للمحاكي ده:",
-                                  initialvalue=default_name[:40], parent=parent)
+    name = messagebox.askstring(L("اسم المحاكي", "Emulator name"), L("اكتب اسم للمحاكي ده:", "A name for this emulator:"),
+                                initialvalue=default_name[:40], parent=parent)
     if name is None:
         return False
     name = name.strip() or default_name[:40]
@@ -4108,7 +4590,7 @@ def _add_picked_emulator(ident, parent) -> bool:
     _my_emulators.append({"name": name, "exe": exe, "cls": cls, "title": ident.get("title", "")})
     _save_config(my_emulators=_my_emulators)
     _forget_emulator_cache()
-    messagebox.showinfo("محاكياتي", f"اتضاف: {name}\n({exe})", parent=parent)
+    messagebox.showinfo(L("محاكياتي", "My emulators"), L(f"اتضاف: {name}\n({exe})", f"Added: {name}\n({exe})"), parent=parent)
     return True
 
 
@@ -4132,7 +4614,7 @@ def _pick_window_with_mouse(parent, on_pick):
     hint = tk.Toplevel(_root)
     hint.overrideredirect(True)
     hint.attributes("-topmost", True)
-    tk.Label(hint, text="دوس بالماوس على نافذة المحاكي  (Esc للإلغاء)",
+    tk.Label(hint, text=L("دوس بالماوس على نافذة المحاكي  (Esc للإلغاء)", "Click the emulator window  (Esc = cancel)"),
              font=("Segoe UI", 13, "bold"), fg="white", bg="#0f5d8c", padx=20, pady=10).pack()
     hint.update_idletasks()
     hint.geometry(f"+{(hint.winfo_screenwidth() - hint.winfo_width()) // 2}+8")
@@ -4187,6 +4669,7 @@ def _open_settings_window():
     (call it through _ui_call from anywhere else). If it is already
     open, the existing window is just brought back to the front instead
     of opening a second copy.
+    1.0.39: four short tabs; the explanation of a setting shows when the mouse rests on its name.
     """
     global _settings_window
 
@@ -4198,230 +4681,77 @@ def _open_settings_window():
 
     win = tk.Toplevel(_root)
     _settings_window = win
-    win.title(f"{APP_NAME} - Settings")
+    win.title(f"{APP_NAME} - {L('الإعدادات', 'Settings')}")
     win.attributes("-topmost", True)
-    # Vertical resizing stays allowed: the help hint below adds a line, and
-    # on short screens (1366x768 laptops) the window must be shrinkable.
     win.resizable(False, True)
-
-    width, height = 460, 720
-    screen_w = win.winfo_screenwidth()
-    screen_h = win.winfo_screenheight()
-    x = (screen_w // 2) - (width // 2)
-    y = (screen_h // 2) - (height // 2)
+    width, height = 480, 560
+    x = (win.winfo_screenwidth() - width) // 2
+    y = max(10, (win.winfo_screenheight() - height) // 2 - 20)
     win.geometry(f"{width}x{height}+{x}+{y}")
 
-    padding = {"padx": 15, "pady": 6}
+    # ---- Save / Close (packed first, at the bottom) ----
+    button_row = tk.Frame(win)
+    button_row.pack(side="bottom", fill="x", padx=16, pady=14)
+    button_row.columnconfigure(0, weight=1, uniform="b")
+    button_row.columnconfigure(1, weight=1, uniform="b")
 
-    # ---- Hint: every setting has a "؟" button next to it ----
-    tk.Label(
-        win,
-        text="دوس على ؟ جنب أي إعداد عشان تعرف بيعمل إيه وإزاي تستخدمه",
-        font=("Segoe UI", 9), fg="#0f5d8c", justify="right", anchor="e",
-    ).pack(fill="x", padx=15, pady=(10, 0))
+    notebook = ttk.Notebook(win, style="Start.TNotebook")
+    notebook.pack(fill="both", expand=True, padx=8, pady=(10, 0))
+    general_tab = _make_scrollable_tab(notebook, win, L("عام", "General"), first=True)
+    engine_tab = _make_scrollable_tab(notebook, win, L("الترجمة", "Translation"))
+    game_tab = _make_scrollable_tab(notebook, win, L("المحاكي", "Emulator"))
+    advanced_tab = _make_scrollable_tab(notebook, win, L("متقدم", "Advanced"))
 
-    # ---- Tabs: General / Engine / Advanced (tone, language, speed and engine
-    # quick-switches live on the main window) ----
-    notebook = ttk.Notebook(win)
-    notebook.pack(fill="both", expand=True, padx=8, pady=(8, 0))
+    def choice(row, var, values, width=17, editable=False):
+        combo = ttk.Combobox(row, textvariable=var, values=values, width=width, font=("Segoe UI", 10),
+                             state="normal" if editable else "readonly", justify=START)
+        combo.pack(side=END)
+        return combo
 
-    general_tab = tk.Frame(notebook)
-    engine_tab = tk.Frame(notebook)
-    notebook.add(general_tab, text="General")
-    notebook.add(engine_tab, text="Engine")
-    # Everything that is rarely changed lives in one scrollable tab.
-    advanced_tab = _make_scrollable_tab(notebook, win, "Advanced")
-    extras_tab = advanced_tab
-    game_tab = tk.Frame(notebook)
-    notebook.add(game_tab, text="Game")
+    # ======================= GENERAL =======================
+    language_var = tk.StringVar(value=UI_LANGUAGES[_ui_lang])
+    row = _setting_line(general_tab, "اللغة  /  Language")
+    _new_tag(row, "ui_language", [choice(row, language_var, list(UI_LANGUAGES.values()))], side=START, padx=8)
 
-    # ======================= GAME TAB (1.0.22) =======================
-    guard_row = _setting_row(game_tab, "guard_block", padding)
-    guard_block_var = tk.BooleanVar(value=_guard_enabled)
-    tk.Checkbutton(guard_row, text="امنع إرسال الكلام العربي اللي متترجمش - وترجمه لوحده",
-                   variable=guard_block_var, font=("Segoe UI", 10)).pack(side="left", anchor="w")
-    tk.Label(game_tab, text="(Enter أو سهم الإرسال الأخضر: صوت تنبيه + ترجمة، وبعدين Enter تاني يبعت)",
-             font=("Segoe UI", 8), fg="gray").pack(anchor="w", padx=30)
-    clear_row = _setting_row(game_tab, "guard_clear", padding)
-    guard_clear_var = tk.BooleanVar(value=_guard_clear_field)
-    tk.Label(clear_row, text="طريقة مسح العربي ولصق الترجمة: من «المسح واللصق» في الشاشة الرئيسية",
-             font=("Segoe UI", 9), fg="gray").pack(side="left", anchor="w")
-    apps_row = _setting_row(game_tab, "guard_apps", padding)
-    tk.Label(apps_row, text="في البرامج دي:", font=("Segoe UI", 10, "bold")).pack(side="left", anchor="w")
-    guard_app_vars = {}
-    presets_frame = tk.Frame(game_tab)
-    presets_frame.pack(fill="x", padx=30)
-    for index, (label, exe) in enumerate(GUARD_APP_PRESETS):
-        var = tk.BooleanVar(value=exe in _guard_apps)
-        guard_app_vars[exe] = var
-        tk.Checkbutton(presets_frame, text=f"{label}  ({exe})", variable=var,
-                       font=("Segoe UI", 9)).grid(row=index // 2, column=index % 2, sticky="w", padx=(0, 12))
-    preset_names = {exe for _label, exe in GUARD_APP_PRESETS}
-    tk.Label(game_tab, text="برامج تانية (اسم الـ .exe، وافصل بفاصلة):", font=("Segoe UI", 9)).pack(
-        anchor="w", padx=30, pady=(8, 0))
-    guard_extra_var = tk.StringVar(value=", ".join(sorted(_guard_apps - preset_names)))
-    tk.Entry(game_tab, textvariable=guard_extra_var, font=("Consolas", 9)).pack(fill="x", padx=30)
+    theme_labels = {"dark": L("غامق", "Dark"), "light": L("فاتح", "Light")}
+    theme_var = tk.StringVar(value=theme_labels[_theme_name])
+    row = _setting_line(general_tab, L("المظهر", "Appearance"))
+    theme_combo = choice(row, theme_var, list(theme_labels.values()))
 
-    # ---- 1.0.31: "My emulators" - for an emulator the program does not recognise by itself ----
-    tk.Label(game_tab, text="محاكياتي  (لو البرنامج مش شايف المحاكي لوحده)",
-             font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=30, pady=(14, 0))
-    tk.Label(game_tab, text="دوس على الزرار، وبعدين دوس بالماوس على نافذة المحاكي. تقدر تضيف أكتر من محاكي.",
-             font=("Segoe UI", 8), fg="gray", wraplength=380, justify="left").pack(anchor="w", padx=30)
-    emu_listbox = tk.Listbox(game_tab, height=4, font=("Segoe UI", 9), exportselection=False)
-    emu_listbox.pack(fill="x", padx=30, pady=(4, 0))
+    def on_theme(_event=None):
+        if theme_var.get() != theme_labels[_theme_name]:
+            _toggle_theme()
+    theme_combo.bind("<<ComboboxSelected>>", on_theme)
 
-    def refresh_emu_list():
-        emu_listbox.delete(0, "end")
-        for entry in _my_emulators:
-            emu_listbox.insert("end", f"{entry['name']}   ({entry['exe']})")
-
-    def save_my_emulators():
-        _save_config(my_emulators=_my_emulators)
-        _forget_emulator_cache()
-        refresh_emu_list()
-
-    def on_emulator_picked(ident):
-        _add_picked_emulator(ident, win)
-        refresh_emu_list()
-
-    def remove_selected_emulator():
-        picked = emu_listbox.curselection()
-        if picked and picked[0] < len(_my_emulators):
-            del _my_emulators[picked[0]]
-            save_my_emulators()
-
-    emu_buttons = tk.Frame(game_tab)
-    emu_buttons.pack(fill="x", padx=30, pady=(4, 8))
-    pick_button = tk.Button(emu_buttons, text="＋  اختار نافذة المحاكي بالماوس",
-                            command=lambda: _pick_window_with_mouse(win, on_emulator_picked))
-    _style_button(pick_button, "primary", font=("Segoe UI", 9, "bold"))
-    pick_button.pack(side="left", ipady=3, ipadx=6)
-    remove_button = tk.Button(emu_buttons, text="مسح المحدد", command=remove_selected_emulator)
-    _style_button(remove_button, "neutral", font=("Segoe UI", 9))
-    remove_button.pack(side="left", padx=8, ipady=3, ipadx=6)
-    refresh_emu_list()
-
-    # ======================= GENERAL TAB =======================
-    # ---- Enabled checkbox ----
-    enabled_var = tk.BooleanVar(value=_enabled)
-
-    def on_toggle_enabled():
-        global _enabled
-        _enabled = enabled_var.get()
-        with _buffer_lock:
-            globals()["_buffer"] = ""
-
-    enabled_row = _setting_row(general_tab, "enabled", padding)
-    tk.Checkbutton(
-        enabled_row, text="Enabled", variable=enabled_var, command=on_toggle_enabled,
-        font=("Arial", 11)
-    ).pack(side="left", anchor="w")
-
-    # ---- Start with Windows checkbox ----
     startup_var = tk.BooleanVar(value=_is_startup_enabled())
 
     def on_toggle_startup():
         if not _set_startup_enabled(startup_var.get()):
-            # Revert the checkbox visually if the registry update failed
-            startup_var.set(_is_startup_enabled())
-            messagebox.showerror(
-                "Could not update startup setting",
-                "Failed to update the Windows startup entry. See the console "
-                "window for details."
-            )
+            startup_var.set(_is_startup_enabled())      # show the real state again
+            messagebox.showerror(L("يفتح مع ويندوز", "Start with Windows"),
+                                 L("مقدرتش أغيّر الإعداد ده في ويندوز.", "Could not change this setting in Windows."),
+                                 parent=win)
+    row = _setting_line(general_tab, L("يفتح مع ويندوز", "Start with Windows"), "startup")
+    _Switch(row, startup_var, on_toggle_startup).pack(side=END)
 
-    startup_row = _setting_row(general_tab, "startup", padding)
-    tk.Checkbutton(
-        startup_row, text="Start with Windows", variable=startup_var, command=on_toggle_startup,
-        font=("Arial", 11)
-    ).pack(side="left", anchor="w")
-
-    # ---- Trigger key ----
-    trigger_row = _setting_row(general_tab, "trigger", padding)
-    tk.Label(
-        trigger_row, text="Trigger key (Arabic -> target language, replaces the typed/selected text):",
-        font=("Arial", 11), wraplength=350, justify="left"
-    ).pack(side="left", anchor="w")
     hotkey_var = tk.StringVar(value=_trigger_key)
-    hotkey_combo = ttk.Combobox(
-        general_tab, textvariable=hotkey_var, values=HOTKEY_PRESETS, font=("Arial", 11)
-    )
-    hotkey_combo.pack(fill="x", padx=15)
-    tk.Label(
-        general_tab, text="(pick a preset above, or type your own, e.g. ctrl+alt+space)",
-        font=("Arial", 8), fg="gray"
-    ).pack(anchor="w", padx=15, pady=(2, 6))
-
-    # ---- Popup trigger key ----
-    popup_row = _setting_row(general_tab, "popup", padding)
-    tk.Label(
-        popup_row, text="Auto-popup toggle key (target language -> Arabic):",
-        font=("Arial", 11), wraplength=350, justify="left"
-    ).pack(side="left", anchor="w")
     popup_hotkey_var = tk.StringVar(value=_popup_trigger_key)
-    popup_hotkey_combo = ttk.Combobox(
-        general_tab, textvariable=popup_hotkey_var, values=HOTKEY_PRESETS, font=("Arial", 11)
-    )
-    popup_hotkey_combo.pack(fill="x", padx=15)
-    tk.Label(
-        general_tab, text="(press once to turn ON: any copy afterward auto-shows its Arabic\n"
-                  "translation in a popup, until you press it again to turn OFF)",
-        font=("Arial", 8), fg="gray", justify="left"
-    ).pack(anchor="w", padx=15, pady=(2, 6))
-
-    # ---- Select-translate trigger key ----
-    select_row = _setting_row(general_tab, "select", padding)
-    tk.Label(
-        select_row, text="Select-translate key (translate mouse-selected text, either direction):",
-        font=("Arial", 11), wraplength=350, justify="left"
-    ).pack(side="left", anchor="w")
     select_hotkey_var = tk.StringVar(value=_select_trigger_key)
-    select_hotkey_combo = ttk.Combobox(
-        general_tab, textvariable=select_hotkey_var, values=HOTKEY_PRESETS, font=("Arial", 11)
-    )
-    select_hotkey_combo.pack(fill="x", padx=15)
-    tk.Label(
-        general_tab, text="(select any text with the mouse in any program, press this key, and\n"
-                  "it's replaced in place with its translation - direction auto-detected)",
-        font=("Arial", 8), fg="gray", justify="left"
-    ).pack(anchor="w", padx=15, pady=(2, 6))
-
-    # ---- Copy text from the screen (1.0.25) ----
-    ocr_row = _setting_row(general_tab, "ocr", padding)
-    tk.Label(
-        ocr_row, text="Copy text from screen key - نسخ كلام من الشاشة:",
-        font=("Arial", 11), wraplength=350, justify="left"
-    ).pack(side="left", anchor="w")
     ocr_hotkey_var = tk.StringVar(value=_ocr_trigger_key)
-    ttk.Combobox(
-        general_tab, textvariable=ocr_hotkey_var, values=["alt+4"] + list(HOTKEY_PRESETS), font=("Arial", 11)
-    ).pack(fill="x", padx=15)
-    tk.Label(
-        general_tab, text="(press it, drag a box around any text on the screen, and the text is copied -\n"
-                  "paste it with Ctrl+V. Uses Windows' own text reader, works offline)",
-        font=("Arial", 8), fg="gray", justify="left"
-    ).pack(anchor="w", padx=15, pady=(2, 6))
+    for text, var, help_key in (
+            (L("ترجم اللي كتبته", "Translate what I typed"), hotkey_var, "trigger"),
+            (L("ترجمة أي حاجة أنسخها", "Translate anything I copy"), popup_hotkey_var, "popup"),
+            (L("ترجم النص المحدد", "Translate the selected text"), select_hotkey_var, "select"),
+            (L("نسخ كلام من الشاشة", "Copy text from the screen"), ocr_hotkey_var, "ocr")):
+        row = _setting_line(general_tab, text, help_key)
+        choice(row, var, HOTKEY_PRESETS, width=14, editable=True)
 
-    # ======================= ENGINE TAB =======================
-    # ---- Translation engine ----
-    engine_row = _setting_row(engine_tab, "engine", padding)
-    tk.Label(engine_row, text="Translation engine:", font=("Arial", 11)).pack(side="left", anchor="w")
+    # ======================= TRANSLATION =======================
     engine_var = tk.StringVar(value=_translate_engine)
-    engine_combo = ttk.Combobox(
-        engine_tab, textvariable=engine_var, values=ENGINE_PRESETS, font=("Arial", 11)
-    )
-    engine_combo.pack(fill="x", padx=15)
-    tk.Label(
-        engine_tab,
-        text="('claude', 'gemini', 'deepl' and 'custom' need your own API key below)",
-        font=("Arial", 8), fg="gray"
-    ).pack(anchor="w", padx=15, pady=(2, 6))
+    row = _setting_line(engine_tab, L("المحرك", "Engine"), "engine")
+    choice(row, engine_var, ENGINE_PRESETS)
 
-    # ---- Engine-specific key panel: ONE area that swaps its contents
-    # depending on the selected engine, instead of showing every
-    # engine's API key box at once (that used to make the window very
-    # crowded). Built by _render_engine_key_panel() below, which is
-    # re-run every time engine_var changes. ----
+    # ---- ONE area that swaps its contents depending on the selected engine (its key / provider) ----
     claude_api_key_var = tk.StringVar(value=_claude_api_key)
     gemini_api_key_var = tk.StringVar(value=_gemini_api_key)
     deepl_api_key_var = tk.StringVar(value=_deepl_api_key)
@@ -4437,8 +4767,8 @@ def _open_settings_window():
         name = custom_provider_var.get().strip()
         p = local_custom_providers.get(name)
         if not p:
-            return "No provider selected yet - press '+ Add' below."
-        return f"Base URL: {p.get('base_url', '')}\nModel: {p.get('model', '')}"
+            return L("لسه مفيش مزوّد - دوس «＋ إضافة».", "No provider yet - press '＋ Add'.")
+        return f"{p.get('base_url', '')}\n{p.get('model', '')}"
 
     def _refresh_provider_combo(select: str = None):
         names = list(local_custom_providers.keys())
@@ -4456,38 +4786,38 @@ def _open_settings_window():
         existing = local_custom_providers.get(original_name, {}) if mode == "edit" else {}
 
         modal = tk.Toplevel(win)
-        modal.title("Add provider" if mode == "add" else f"Edit '{original_name}'")
+        modal.title(L("إضافة مزوّد", "Add provider") if mode == "add" else L(f"تعديل {original_name}", f"Edit {original_name}"))
         modal.attributes("-topmost", True)
         modal.resizable(False, False)
         mpad = {"padx": 15, "pady": 4}
 
-        tk.Label(modal, text="Provider name (e.g. OpenRouter, Groq):", font=("Arial", 10)).pack(anchor="w", **mpad)
+        tk.Label(modal, text=L("اسم المزوّد (مثلًا OpenRouter):", "Provider name (e.g. OpenRouter):"), font=("Segoe UI", 10)).pack(anchor=START_ANCHOR, **mpad)
         name_var = tk.StringVar(value=original_name)
-        tk.Entry(modal, textvariable=name_var, font=("Arial", 10), width=42).pack(padx=15)
+        tk.Entry(modal, textvariable=name_var, font=("Segoe UI", 10), width=42).pack(padx=15)
 
-        tk.Label(modal, text="Base URL (e.g. https://openrouter.ai/api/v1):", font=("Arial", 10)).pack(anchor="w", **mpad)
+        tk.Label(modal, text=L("العنوان - Base URL (مثلًا https://openrouter.ai/api/v1):", "Base URL (e.g. https://openrouter.ai/api/v1):"), font=("Segoe UI", 10)).pack(anchor=START_ANCHOR, **mpad)
         base_url_var = tk.StringVar(value=existing.get("base_url", ""))
-        tk.Entry(modal, textvariable=base_url_var, font=("Arial", 10), width=42).pack(padx=15)
+        tk.Entry(modal, textvariable=base_url_var, font=("Segoe UI", 10), width=42).pack(padx=15)
 
-        tk.Label(modal, text="API key:", font=("Arial", 10)).pack(anchor="w", **mpad)
+        tk.Label(modal, text=L("المفتاح - API key:", "API key:"), font=("Segoe UI", 10)).pack(anchor=START_ANCHOR, **mpad)
         modal_key_var = tk.StringVar(value=existing.get("api_key", ""))
-        tk.Entry(modal, textvariable=modal_key_var, font=("Arial", 10), width=42, show="*").pack(padx=15)
+        tk.Entry(modal, textvariable=modal_key_var, font=("Segoe UI", 10), width=42, show="*").pack(padx=15)
 
-        tk.Label(modal, text="Model name (e.g. gpt-4o-mini):", font=("Arial", 10)).pack(anchor="w", **mpad)
+        tk.Label(modal, text=L("الموديل - Model:", "Model:"), font=("Segoe UI", 10)).pack(anchor=START_ANCHOR, **mpad)
         model_row = tk.Frame(modal)
         model_row.pack(fill="x", padx=15)
         model_var = tk.StringVar(value=existing.get("model", ""))
-        model_combo = ttk.Combobox(model_row, textvariable=model_var, font=("Arial", 10), width=30)
+        model_combo = ttk.Combobox(model_row, textvariable=model_var, font=("Segoe UI", 10), width=30)
         model_combo.pack(side="left", fill="x", expand=True)
-        fetch_models_btn = tk.Button(model_row, text="Fetch models", font=("Arial", 9))
+        fetch_models_btn = tk.Button(model_row, text=L("هات القايمة", "Fetch models"), font=("Segoe UI", 9))
         fetch_models_btn.pack(side="left", padx=(6, 0))
 
         tk.Label(
             modal,
-            text="Works with any OpenAI-compatible provider (OpenAI, OpenRouter,\n"
-                 "Groq, DeepSeek, Mistral, a local Ollama/LM Studio server, ...).",
-            font=("Arial", 8), fg="gray", justify="left"
-        ).pack(anchor="w", padx=15, pady=(4, 4))
+            text=L("أي مزوّد متوافق مع OpenAI: OpenRouter, Groq, DeepSeek, Mistral, Ollama...",
+                   "Any OpenAI-compatible provider: OpenRouter, Groq, DeepSeek, Mistral, Ollama..."),
+            font=("Segoe UI", 8), fg="gray", justify=START
+        ).pack(anchor=START_ANCHOR, padx=15, pady=(4, 4))
 
         # ---- "Test connection" / "Fetch models" status line ----
         # Shared by both buttons below - only one of them runs at a
@@ -4495,7 +4825,7 @@ def _open_settings_window():
         conn_status_var = tk.StringVar(value="")
         test_row = tk.Frame(modal)
         test_row.pack(fill="x", padx=15, pady=(0, 4))
-        test_btn = tk.Button(test_row, text="Test connection", font=("Arial", 9))
+        test_btn = tk.Button(test_row, text=L("اختبر الاتصال", "Test connection"), font=("Segoe UI", 9))
         test_btn.pack(side="left")
         def _copy_status():
             try:
@@ -4503,13 +4833,13 @@ def _open_settings_window():
                 modal.clipboard_append(conn_status_var.get())
             except Exception:
                 pass
-        tk.Button(test_row, text="Copy message", font=("Arial", 9),
+        tk.Button(test_row, text=L("انسخ الرسالة", "Copy message"), font=("Segoe UI", 9),
                   command=_copy_status).pack(side="left", padx=(6, 0))
 
         # Read-only text box (you can select / copy / scroll the FULL message)
         status_box_frame = tk.Frame(modal)
         status_box_frame.pack(fill="x", padx=15, pady=(0, 6))
-        status_box = tk.Text(status_box_frame, height=7, width=46, font=("Arial", 9),
+        status_box = tk.Text(status_box_frame, height=7, width=46, font=("Segoe UI", 9),
                              wrap="word", relief="flat", state="disabled")
         status_scroll = ttk.Scrollbar(status_box_frame, orient="vertical", command=status_box.yview)
         status_box.configure(yscrollcommand=status_scroll.set)
@@ -4528,10 +4858,10 @@ def _open_settings_window():
             model = _strip_model_suffix(model_var.get())
             api_key = modal_key_var.get().strip()
             if not base_url or not model:
-                conn_status_var.set("❌ املأ Base URL والـ Model الأول.")
+                conn_status_var.set(L("❌ املأ Base URL والـ Model الأول.", "❌ Fill in the Base URL and the model first."))
                 return
             test_btn.config(state="disabled")
-            conn_status_var.set("⏳ بيتم الاختبار...")
+            conn_status_var.set(L("⏳ بيتم الاختبار...", "⏳ Testing..."))
 
             def worker():
                 ok, message = _test_custom_provider_connection(base_url, api_key, model)
@@ -4551,10 +4881,10 @@ def _open_settings_window():
             base_url = base_url_var.get().strip()
             api_key = modal_key_var.get().strip()
             if not base_url:
-                conn_status_var.set("❌ اكتب الـ Base URL الأول.")
+                conn_status_var.set(L("❌ اكتب الـ Base URL الأول.", "❌ Fill in the Base URL first."))
                 return
             fetch_models_btn.config(state="disabled")
-            conn_status_var.set("⏳ بيتم جلب قايمة الموديلات...")
+            conn_status_var.set(L("⏳ بيتم جلب قايمة الموديلات...", "⏳ Fetching the list of models..."))
 
             def worker():
                 ok, result = _fetch_custom_provider_models(base_url, api_key)
@@ -4564,7 +4894,8 @@ def _open_settings_window():
                     if ok:
                         model_combo["values"] = _models_with_quality(result)
                         best = _models_with_quality(result)[0]
-                        conn_status_var.set(f"✅ لقيت {len(result)} موديل مرتبين من الأفضل للأقل (النسبة تقديرية لجودة الترجمة عربي↔إنجليزي). الأعلى: {best}")
+                        conn_status_var.set(L(f"✅ لقيت {len(result)} موديل مرتبين من الأفضل للأقل (النسبة تقديرية). الأعلى: {best}",
+                                              f"✅ Found {len(result)} models, best first (the % is an estimate). Top: {best}"))
                     else:
                         conn_status_var.set(f"❌ {result}")
 
@@ -4580,9 +4911,11 @@ def _open_settings_window():
             model_var.set(clean)
             q = _estimate_model_quality(clean)
             if q is None:
-                conn_status_var.set("⚠ الموديل ده مش موديل نصوص/ترجمة (صوت/صور/embedding) - اختار غيره.")
+                conn_status_var.set(L("⚠ الموديل ده مش موديل نصوص (صوت أو صور) - اختار غيره.",
+                                      "⚠ This is not a text model (audio / images) - pick another one."))
             else:
-                conn_status_var.set(f"⭐ جودة الترجمة التقديرية: {q}% (تقدير حسب نوع وحجم الموديل - مش اختبار فعلي)")
+                conn_status_var.set(L(f"⭐ جودة الترجمة التقديرية: {q}% (تقدير حسب نوع الموديل، مش اختبار فعلي)",
+                                      f"⭐ Estimated translation quality: {q}% (from the model's type, not a real test)"))
         model_combo.bind("<<ComboboxSelected>>", on_model_selected)
 
         def on_modal_save():
@@ -4591,7 +4924,7 @@ def _open_settings_window():
             model = _strip_model_suffix(model_var.get())
             if not name or not base_url or not model:
                 messagebox.showerror(
-                    "Missing info", "Provider name, Base URL and Model are all required.",
+                    L("بيانات ناقصة", "Missing info"), L("الاسم والـ Base URL والـ Model لازم يتملوا.", "Name, Base URL and model are all required."),
                     parent=modal
                 )
                 return
@@ -4605,7 +4938,7 @@ def _open_settings_window():
 
         def on_modal_delete():
             if original_name and messagebox.askyesno(
-                "Delete provider", f"Remove '{original_name}'?", parent=modal
+                L("مسح المزوّد", "Delete provider"), L(f"تمسح {original_name}؟", f"Remove {original_name}?"), parent=modal
             ):
                 local_custom_providers.pop(original_name, None)
                 _refresh_provider_combo()
@@ -4613,10 +4946,10 @@ def _open_settings_window():
 
         modal_btn_row = tk.Frame(modal)
         modal_btn_row.pack(pady=10)
-        tk.Button(modal_btn_row, text="Save", width=10, command=on_modal_save).pack(side="left", padx=4)
+        tk.Button(modal_btn_row, text=L("حفظ", "Save"), width=10, command=on_modal_save).pack(side="left", padx=4)
         if mode == "edit":
-            tk.Button(modal_btn_row, text="Delete", width=10, command=on_modal_delete).pack(side="left", padx=4)
-        tk.Button(modal_btn_row, text="Cancel", width=10, command=modal.destroy).pack(side="left", padx=4)
+            tk.Button(modal_btn_row, text=L("مسح", "Delete"), width=10, command=on_modal_delete).pack(side="left", padx=4)
+        tk.Button(modal_btn_row, text=L("إلغاء", "Cancel"), width=10, command=modal.destroy).pack(side="left", padx=4)
         _theme_apply_to(modal)
 
     def _render_engine_key_panel(*_args):
@@ -4626,71 +4959,42 @@ def _open_settings_window():
         engine = engine_var.get().strip().lower()
         nonlocal provider_combo, provider_summary_label
 
-        if engine == "claude":
-            row = _setting_row(engine_key_container, "claude_key", padding)
-            tk.Label(row, text="Claude API key:", font=("Arial", 11)).pack(side="left", anchor="w")
-            key_row = tk.Frame(engine_key_container)
-            key_row.pack(fill="x", padx=15)
-            tk.Entry(key_row, textvariable=claude_api_key_var, font=("Arial", 10), show="*").pack(
-                side="left", fill="x", expand=True)
-            tk.Button(key_row, text="Get API key", font=("Arial", 9),
-                      command=lambda: webbrowser.open("https://console.anthropic.com/settings/keys")
-                      ).pack(side="left", padx=(6, 0))
-
-        elif engine == "gemini":
-            row = _setting_row(engine_key_container, "gemini_key", padding)
-            tk.Label(row, text="Gemini API key:", font=("Arial", 11)).pack(side="left", anchor="w")
-            key_row = tk.Frame(engine_key_container)
-            key_row.pack(fill="x", padx=15)
-            tk.Entry(key_row, textvariable=gemini_api_key_var, font=("Arial", 10), show="*").pack(
-                side="left", fill="x", expand=True)
-            tk.Button(key_row, text="Get API key", font=("Arial", 9),
-                      command=lambda: webbrowser.open("https://aistudio.google.com/apikey")
-                      ).pack(side="left", padx=(6, 0))
-
-        elif engine == "deepl":
-            row = _setting_row(engine_key_container, "deepl_key", padding)
-            tk.Label(row, text="DeepL API key:", font=("Arial", 11)).pack(side="left", anchor="w")
-            key_row = tk.Frame(engine_key_container)
-            key_row.pack(fill="x", padx=15)
-            tk.Entry(key_row, textvariable=deepl_api_key_var, font=("Arial", 10), show="*").pack(
-                side="left", fill="x", expand=True)
-            tk.Button(key_row, text="Get API key", font=("Arial", 9),
-                      command=lambda: webbrowser.open("https://www.deepl.com/en/your-account/keys")
-                      ).pack(side="left", padx=(6, 0))
+        keys = {
+            "claude": (claude_api_key_var, "claude_key", "https://console.anthropic.com/settings/keys"),
+            "gemini": (gemini_api_key_var, "gemini_key", "https://aistudio.google.com/apikey"),
+            "deepl": (deepl_api_key_var, "deepl_key", "https://www.deepl.com/en/your-account/keys"),
+        }
+        if engine in keys:
+            key_var, help_key, url = keys[engine]
+            name = {"claude": "Claude", "gemini": "Gemini", "deepl": "DeepL"}[engine]
+            row = _setting_line(engine_key_container, L(f"مفتاح {name}", f"{name} API key"), help_key)
+            get_button = tk.Button(row, text=L("هات مفتاح", "Get a key"), command=lambda: webbrowser.open(url))
+            _style_button(get_button, "neutral", font=("Segoe UI", 9, "bold"))
+            get_button.pack(side=END, ipady=1)
+            tk.Entry(engine_key_container, textvariable=key_var, font=("Segoe UI", 10), show="*").pack(
+                fill="x", padx=16, pady=(0, 8), ipady=3)
 
         elif engine == "custom":
-            row = _setting_row(engine_key_container, "custom_engine", padding)
-            tk.Label(row, text="AI provider:", font=("Arial", 11)).pack(side="left", anchor="w")
-            provider_row = tk.Frame(engine_key_container)
-            provider_row.pack(fill="x", padx=15)
+            row = _setting_line(engine_key_container, L("المزوّد", "Provider"), "custom_engine")
+            for text, mode in ((L("تعديل", "Edit"), "edit"), (L("＋ إضافة", "＋ Add"), "add")):
+                button = tk.Button(row, text=text, command=lambda m=mode: _open_provider_editor(m))
+                _style_button(button, "neutral", font=("Segoe UI", 9, "bold"))
+                button.pack(side=END, padx=3, ipady=1)
             provider_combo = ttk.Combobox(
-                provider_row, textvariable=custom_provider_var,
-                values=list(local_custom_providers.keys()), state="readonly", font=("Arial", 10)
-            )
-            provider_combo.pack(side="left", fill="x", expand=True)
-            tk.Button(provider_row, text="+ Add", font=("Arial", 9),
-                      command=lambda: _open_provider_editor("add")).pack(side="left", padx=(6, 0))
-
-            action_row = tk.Frame(engine_key_container)
-            action_row.pack(fill="x", padx=15, pady=(4, 0))
-            tk.Button(action_row, text="Edit", font=("Arial", 9),
-                      command=lambda: _open_provider_editor("edit")).pack(side="left")
-
-            provider_summary_label = tk.Label(
-                engine_key_container, text="", font=("Arial", 8), fg="gray", justify="left"
-            )
-            provider_summary_label.pack(anchor="w", padx=15, pady=(4, 6))
+                engine_key_container, textvariable=custom_provider_var,
+                values=list(local_custom_providers.keys()), state="readonly", font=("Segoe UI", 10))
+            provider_combo.pack(fill="x", padx=16)
+            provider_summary_label = tk.Label(engine_key_container, text="", font=("Segoe UI", 8), fg="gray",
+                                              justify=START)
+            provider_summary_label.pack(anchor=START_ANCHOR, padx=16, pady=(4, 6))
             provider_combo.bind("<<ComboboxSelected>>",
-                                 lambda e: provider_summary_label.config(text=_provider_summary_text()))
+                                lambda e: provider_summary_label.config(text=_provider_summary_text()))
             provider_summary_label.config(text=_provider_summary_text())
 
         else:
-            # google / bing / baidu / argos - free, no key needed
-            tk.Label(
-                engine_key_container, text="This engine is free - no API key needed.",
-                font=("Arial", 9), fg="gray"
-            ).pack(anchor="w", padx=15, pady=(2, 6))
+            tk.Label(engine_key_container, text=L("المحرك ده مجاني ومش محتاج مفتاح.",
+                                                  "This engine is free - no key needed."),
+                     font=("Segoe UI", 9), fg="gray").pack(anchor=START_ANCHOR, padx=16, pady=(0, 8))
 
         _theme_apply_to(engine_key_container)
 
@@ -4699,58 +5003,120 @@ def _open_settings_window():
     engine_var.trace_add("write", _render_engine_key_panel)
     _render_engine_key_panel()
 
-    # ======================= EXTRAS TAB =======================
-    _note = {"font": ("Arial", 8), "fg": "gray", "justify": "left", "wraplength": 390}
-
-    # ---- Tone quick key (the tone itself is picked on the main window) ----
-    tone_row = _setting_row(extras_tab, "tone", padding)
-    tk.Label(tone_row, text="Quick key to switch tone (optional, e.g. ctrl+alt+t):",
-             font=("Arial", 10)).pack(side="left", anchor="w")
-    tone_hotkey_var = tk.StringVar(value=_tone_trigger_key)
-    tk.Entry(extras_tab, textvariable=tone_hotkey_var, font=("Arial", 10)).pack(fill="x", padx=15, pady=(0, 2))
-    tk.Label(extras_tab, text="(the tone itself - formal / normal / casual / gamer / street / street+gamer - is picked on the "
-                              "main window; AI engines only)", **_note).pack(anchor="w", padx=15, pady=(0, 4))
-
-    # ---- Cache ----
-    cache_row = _setting_row(extras_tab, "cache", padding)
     cache_var = tk.BooleanVar(value=_cache_enabled)
-    tk.Checkbutton(cache_row, text="Remember translations (memory only)", variable=cache_var,
-                   font=("Arial", 10)).pack(side="left", anchor="w")
-    tk.Button(extras_tab, text="Clear remembered translations", font=("Arial", 8),
-              command=lambda: messagebox.showinfo(
-                  "Cache", f"Cleared {_clear_translation_cache()} remembered translation(s).",
-                  parent=win)).pack(anchor="w", padx=15)
+    row = _setting_line(engine_tab, L("تذكّر الترجمات", "Remember translations"), "cache")
+    _Switch(row, cache_var).pack(side=END)
 
-    # ---- Indicator ----
-    indicator_row = _setting_row(extras_tab, "indicator", padding)
+    def on_clear_cache():
+        count = _clear_translation_cache()
+        clear_button.config(text=L(f"اتمسح {count} ✓", f"Cleared {count} ✓"))
+    clear_button = tk.Button(row, text=L("امسحها", "Clear"), command=on_clear_cache)
+    _style_button(clear_button, "neutral", font=("Segoe UI", 9))
+    clear_button.pack(side=END, padx=10)
+
+    pretranslate_var = tk.BooleanVar(value=_pretranslate_enabled)
+    row = _setting_line(engine_tab, L("ترجمة مسبقة", "Translate ahead"), "pretranslate")
+    _Switch(row, pretranslate_var).pack(side=END)
+    _new_tag(row, "pretranslate", [row.winfo_children()[-1]], side=START, padx=8)
+
+    popup_hide_var = tk.StringVar(value=POPUP_HIDE_CHOICES[_popup_hide_after])
+    row = _setting_line(engine_tab, L("مربع الترجمة يختفي", "Hide the translation box"), "popup_box")
+    _new_tag(row, "popup_box", [choice(row, popup_hide_var, list(POPUP_HIDE_CHOICES.values()))], side=START, padx=8)
+    popup_movable_var = tk.BooleanVar(value=_popup_movable)
+    row = _setting_line(engine_tab, L("تحريك مربع الترجمة", "Movable translation box"), "popup_movable")
+    _Switch(row, popup_movable_var).pack(side=END)
+    popup_count_var = tk.StringVar(value=str(_popup_count))
+    row = _setting_line(engine_tab, L("كام ترجمة في المربع", "Translations in the box"), "popup_box")
+    choice(row, popup_count_var, ["1", "2", "3"], width=5)
+
+    # ======================= EMULATOR =======================
+    guard_block_var = tk.BooleanVar(value=_guard_enabled)
+    row = _setting_line(game_tab, L("منع إرسال العربي", "Block sending Arabic"), "guard_block")
+    _Switch(row, guard_block_var).pack(side=END)
+
+    erase_speed_var = tk.StringVar(value=EMULATOR_ERASE_SPEEDS[_emulator_erase_speed])
+    row = _setting_line(game_tab, L("سرعة المسح", "Erase speed"), "emulator_erase_speed")
+    _new_tag(row, "emulator_erase_speed",
+             [choice(row, erase_speed_var, list(EMULATOR_ERASE_SPEEDS.values()))], side=START, padx=8)
+
+    # ---- "My emulators": for an emulator the program does not recognise by itself ----
+    row = _setting_line(game_tab, L("محاكياتي", "My emulators"))
+    _tooltip(row, L("لو البرنامج مش شايف المحاكي بتاعك لوحده، ضيفه من هنا.",
+                    "If the program does not see your emulator by itself, add it here."))
+    emulators_frame = tk.Frame(game_tab)
+    emulators_frame.pack(fill="x", padx=16)
+
+    def remove_emulator(entry):
+        if entry in _my_emulators:
+            _my_emulators.remove(entry)
+            _save_config(my_emulators=_my_emulators)
+            _forget_emulator_cache()
+        refresh_emu_list()
+
+    def refresh_emu_list():
+        for child in emulators_frame.winfo_children():
+            child.destroy()
+        for entry in list(_my_emulators):
+            line = tk.Frame(emulators_frame)
+            line.pack(fill="x", pady=2)
+            tk.Label(line, text=f"{entry['name'][:28]}   ({entry['exe']})", font=("Segoe UI", 9)).pack(side=START)
+            tk.Button(line, text="✕", font=("Segoe UI", 9), fg="#b3261e", relief="flat", bd=0, cursor="hand2",
+                      command=lambda e=entry: remove_emulator(e)).pack(side=END)
+        if not _my_emulators:
+            tk.Label(emulators_frame, text=L("مفيش - البرنامج بيتعرف على المحاكيات المشهورة لوحده.",
+                                             "None - well-known emulators are recognised automatically."),
+                     font=("Segoe UI", 9), fg="gray").pack(anchor=START_ANCHOR)
+        _theme_apply_to(emulators_frame)
+
+    def on_emulator_picked(ident):
+        _add_picked_emulator(ident, win)
+        refresh_emu_list()
+
+    pick_button = tk.Button(game_tab, text=L("＋  اختار نافذة المحاكي بالماوس", "＋  Pick a window with the mouse"),
+                            command=lambda: _pick_window_with_mouse(win, on_emulator_picked))
+    _style_button(pick_button, "primary", font=("Segoe UI", 10, "bold"))
+    pick_button.pack(fill="x", padx=16, pady=(6, 10), ipady=4)
+    refresh_emu_list()
+
+    # ---- Other programs guarded against sending Arabic (folded away) ----
+    row = _setting_line(game_tab, L("برامج تانية", "Other programs"), "guard_apps")
+    apps_button = tk.Button(row, text=L("إظهار", "Show"))
+    _style_button(apps_button, "neutral", font=("Segoe UI", 9, "bold"))
+    apps_button.pack(side=END, ipady=1, ipadx=6)
+    apps_frame = tk.Frame(game_tab)
+    guard_app_vars = {}
+    grid = tk.Frame(apps_frame)
+    grid.pack(fill="x", padx=16)
+    for column in (0, 1):
+        grid.columnconfigure(column, weight=1, uniform="apps")
+    for index, (label, exe) in enumerate(GUARD_APP_PRESETS):
+        var = tk.BooleanVar(value=exe in _guard_apps)
+        guard_app_vars[exe] = var
+        column = (1 - index % 2) if UI_RTL else index % 2
+        tk.Checkbutton(grid, text=label, variable=var, font=("Segoe UI", 10)).grid(
+            row=index // 2, column=column, sticky=START_ANCHOR)
+    preset_names = {exe for _label, exe in GUARD_APP_PRESETS}
+    guard_extra_var = tk.StringVar(value=", ".join(sorted(_guard_apps - preset_names)))
+    tk.Label(apps_frame, text=L("غيرهم (اسم الملف زي game.exe، وافصل بفاصلة):",
+                                "Others (file names like game.exe, separated by commas):"),
+             font=("Segoe UI", 9), fg="gray").pack(anchor=START_ANCHOR, padx=16, pady=(6, 0))
+    tk.Entry(apps_frame, textvariable=guard_extra_var, font=("Consolas", 10)).pack(
+        fill="x", padx=16, pady=(2, 12), ipady=2)
+
+    def toggle_apps():
+        if apps_frame.winfo_manager():
+            apps_frame.pack_forget()
+            apps_button.config(text=L("إظهار", "Show"))
+        else:
+            apps_frame.pack(fill="x")
+            apps_button.config(text=L("إخفاء", "Hide"))
+    apps_button.config(command=toggle_apps)
+
+    # ======================= ADVANCED =======================
     indicator_var = tk.BooleanVar(value=_indicator_enabled)
-    tk.Checkbutton(indicator_row, text="Show the 'translating...' capsule", variable=indicator_var,
-                   font=("Arial", 10)).pack(side="left", anchor="w")
-    sound_var = tk.BooleanVar(value=_working_sound)
-    tk.Checkbutton(extras_tab, text="Play a soft sound when a translation starts", variable=sound_var,
-                   font=("Arial", 10)).pack(anchor="w", padx=15)
+    row = _setting_line(advanced_tab, L("علامة «جاري الترجمة»", "The 'Translating...' capsule"), "indicator")
+    _Switch(row, indicator_var).pack(side=END)
 
-    # ---- Paste threshold ----
-    paste_row = _setting_row(extras_tab, "paste_threshold", padding)
-    tk.Label(paste_row, text="Paste instead of typing when longer than:",
-             font=("Arial", 10)).pack(side="left", anchor="w")
-    paste_var = tk.StringVar(value=str(_paste_threshold))
-    tk.Spinbox(extras_tab, from_=0, to=5000, textvariable=paste_var, width=8,
-               font=("Arial", 10)).pack(anchor="w", padx=15)
-    tk.Label(extras_tab, text="(characters; 0 = always type key-by-key; never used in 'safe' speed)",
-             **_note).pack(anchor="w", padx=15, pady=(2, 2))
-
-    # ---- Per-app typing speed ----
-    app_speed_row = _setting_row(extras_tab, "app_speed", padding)
-    tk.Label(app_speed_row, text="Typing speed per program:", font=("Arial", 10)).pack(side="left", anchor="w")
-    app_rules_text = tk.Text(extras_tab, height=4, width=40, font=("Consolas", 9))
-    app_rules_text.pack(fill="x", padx=15)
-    app_rules_text.insert("1.0", "\n".join(f"{k} = {v}" for k, v in sorted(_app_speed_rules.items())))
-    tk.Label(extras_tab, text="(one per line, e.g.  hd-player.exe = safe   - speeds: turbo / normal / "
-                              "safe. Program names: Task Manager > Details)", **_note).pack(anchor="w", padx=15, pady=(2, 2))
-
-    # ---- Where the data lives (bottom of the Advanced tab) ----
-    tk.Frame(advanced_tab, height=1, bg="#ddd").pack(fill="x", padx=15, pady=(12, 0))
     def _open_config_folder():
         try:
             os.makedirs(CONFIG_DIR, exist_ok=True)
@@ -4759,118 +5125,43 @@ def _open_settings_window():
             else:
                 webbrowser.open(f"file:///{CONFIG_DIR}")
         except Exception as e:
-            messagebox.showerror("Could not open folder", str(e), parent=win)
+            messagebox.showerror(L("مقدرتش أفتح الفولدر", "Could not open the folder"), str(e), parent=win)
 
-    tk.Label(
-        advanced_tab, text="Where this program keeps your data on this machine:",
-        font=("Arial", 11), wraplength=390, justify="left"
-    ).pack(anchor="w", padx=15, pady=(14, 6))
+    for text, button_text, command in (
+            (L("فولدر الإعدادات والسجل", "Settings and log folder"), L("افتح", "Open"), _open_config_folder),
+            (L("التحديثات", "Updates"), L("افحص دلوقتي", "Check now"), _check_for_update_manual),
+            (L("شرح البرنامج", "Guide"), L("افتح", "Open"), lambda: _show_onboarding(win))):
+        row = _setting_line(advanced_tab, text)
+        button = tk.Button(row, text=button_text, command=command)
+        _style_button(button, "neutral", font=("Segoe UI", 9, "bold"))
+        button.pack(side=END, ipady=1, ipadx=6)
+    tk.Label(advanced_tab, text=f"{APP_NAME}  v{APP_VERSION}", font=("Segoe UI", 9), fg="gray").pack(pady=14)
 
-    for label_text, path in (
-        ("Settings (config.json):", CONFIG_FILE_PATH),
-        ("Log (log.txt):", LOG_FILE_PATH),
-        ("Favorites (favorites.json):", FAVORITES_FILE_PATH),
-    ):
-        tk.Label(advanced_tab, text=label_text, font=("Arial", 10, "bold")).pack(
-            anchor="w", padx=15, pady=(6, 0))
-        path_row = tk.Frame(advanced_tab)
-        path_row.pack(fill="x", padx=15)
-        path_entry = tk.Entry(path_row, font=("Consolas", 9))
-        path_entry.insert(0, path)
-        path_entry.config(state="readonly")
-        path_entry.pack(side="left", fill="x", expand=True)
-
-    tk.Button(
-        advanced_tab, text="Open folder", font=("Arial", 10), command=_open_config_folder
-    ).pack(anchor="w", padx=15, pady=(14, 6))
-
-    tk.Label(
-        advanced_tab, text=f"Version: {APP_VERSION}", font=("Arial", 10, "bold")
-    ).pack(anchor="w", padx=15, pady=(10, 2))
-    tk.Button(
-        advanced_tab, text="Check for updates", font=("Arial", 10), command=_check_for_update_manual
-    ).pack(anchor="w", padx=15, pady=(0, 6))
-    tk.Button(
-        advanced_tab, text="What's new - إيه الجديد", font=("Arial", 10),
-        command=lambda: _show_whats_new(win)
-    ).pack(anchor="w", padx=15, pady=(0, 6))
-    tk.Button(
-        advanced_tab, text="Guide - شرح البرنامج", font=("Arial", 10),
-        command=lambda: _show_onboarding(win)
-    ).pack(anchor="w", padx=15, pady=(0, 6))
-
-    tk.Label(
-        advanced_tab,
-        text=f"Log entries older than {LOG_RETENTION_DAYS} days are trimmed automatically.",
-        font=("Arial", 8), fg="gray", wraplength=390, justify="left"
-    ).pack(anchor="w", padx=15, pady=(2, 6))
-
-
-    # ---- Apply / Close buttons ----
+    # ---- Save ----
     def on_apply():
         global _translate_engine, _claude_api_key, _gemini_api_key, _deepl_api_key
-        global _custom_providers, _custom_provider_selected, _typing_speed_profile, _key_delay
-        global _target_language
-        global _translation_tone, _cache_enabled, _indicator_enabled, _working_sound
-        global _paste_threshold, _app_speed_rules, _usage_alert_level
-        new_hotkey = hotkey_var.get().strip().lower()
-        if new_hotkey and new_hotkey != _trigger_key:
-            if not _register_hotkey(new_hotkey):
-                messagebox.showerror(
-                    "Invalid hotkey",
-                    f"Could not register '{new_hotkey}'.\n\n"
-                    "If it's made only of Ctrl/Alt/Shift/Win with nothing "
-                    "else, Windows reserves that combo for itself (e.g. "
-                    "Ctrl+Shift switches keyboard language). Add a normal "
-                    "key to it, e.g. 'ctrl+shift+z'.\n\n"
-                    "Keeping the previous hotkey."
-                )
-                hotkey_var.set(_trigger_key)
-
-        new_popup_hotkey = popup_hotkey_var.get().strip().lower()
-        if new_popup_hotkey and new_popup_hotkey != _popup_trigger_key:
-            if not _register_popup_hotkey(new_popup_hotkey):
-                messagebox.showerror(
-                    "Invalid popup hotkey",
-                    f"Could not register '{new_popup_hotkey}' as the popup "
-                    "trigger key (it may be invalid, reserved, or already "
-                    "used as the other trigger key).\n\n"
-                    "Keeping the previous popup hotkey."
-                )
-                popup_hotkey_var.set(_popup_trigger_key)
-
-        new_select_hotkey = select_hotkey_var.get().strip().lower()
-        if new_select_hotkey and new_select_hotkey != _select_trigger_key:
-            if not _register_select_hotkey(new_select_hotkey):
-                messagebox.showerror(
-                    "Invalid Select-translate hotkey",
-                    f"Could not register '{new_select_hotkey}' as the "
-                    "Select-translate key (it may be invalid, reserved, or "
-                    "already used as another hotkey in this program).\n\n"
-                    "Keeping the previous key."
-                )
-                select_hotkey_var.set(_select_trigger_key)
-
-        new_ocr_hotkey = ocr_hotkey_var.get().strip().lower()
-        if new_ocr_hotkey and new_ocr_hotkey != _ocr_trigger_key:
-            if not _register_ocr_hotkey(new_ocr_hotkey):
-                messagebox.showerror(
-                    "Invalid copy-text key",
-                    f"Could not register '{new_ocr_hotkey}' as the 'Copy text from screen' key "
-                    "(invalid, only modifier keys, or already used by another key of this program).\n\n"
-                    "Keeping the previous key."
-                )
-                ocr_hotkey_var.set(_ocr_trigger_key)
-
-        new_tone_hotkey = tone_hotkey_var.get().strip().lower()
-        if new_tone_hotkey != _tone_trigger_key:
-            if not _register_tone_hotkey(new_tone_hotkey):
-                messagebox.showerror(
-                    "Invalid tone key",
-                    f"Could not register '{new_tone_hotkey}' as the tone-switch key (invalid, "
-                    "only modifier keys, or already used by another key of this program).\n\n"
-                    "Keeping the previous one.")
-                tone_hotkey_var.set(_tone_trigger_key)
+        global _custom_providers, _custom_provider_selected
+        global _cache_enabled, _indicator_enabled, _usage_alert_level
+        problem = ""
+        for var, current, register, name in (
+                (hotkey_var, _trigger_key, _register_hotkey, L("ترجم اللي كتبته", "Translate what I typed")),
+                (popup_hotkey_var, _popup_trigger_key, _register_popup_hotkey,
+                 L("ترجمة أي حاجة أنسخها", "Translate anything I copy")),
+                (select_hotkey_var, _select_trigger_key, _register_select_hotkey,
+                 L("ترجم النص المحدد", "Translate the selected text")),
+                (ocr_hotkey_var, _ocr_trigger_key, _register_ocr_hotkey,
+                 L("نسخ كلام من الشاشة", "Copy text from the screen"))):
+            wanted = var.get().strip().lower()
+            if wanted and wanted != current and not register(wanted):
+                var.set(current)
+                problem += L(f"الاختصار {wanted} مش نافع لـ «{name}»، فضلت على القديم.\n",
+                             f"The key {wanted} cannot be used for '{name}'; the old one was kept.\n")
+        if problem:
+            messagebox.showerror(
+                L("اختصار مش نافع", "Key not available"),
+                problem + L("\nممكن يكون مستخدم في اختصار تاني، أو Ctrl/Alt/Shift لوحدهم من غير زرار معاهم.",
+                            "\nIt may be used by another key here, or it is only Ctrl/Alt/Shift without a normal key."),
+                parent=win)
 
         if cache_var.get() != _cache_enabled:
             _cache_enabled = cache_var.get()
@@ -4881,42 +5172,30 @@ def _open_settings_window():
         if indicator_var.get() != _indicator_enabled:
             _indicator_enabled = indicator_var.get()
             _save_config(show_working_indicator=_indicator_enabled)
-        if sound_var.get() != _working_sound:
-            _working_sound = sound_var.get()
-            _save_config(working_sound=_working_sound)
+        global _pretranslate_enabled, _popup_hide_after, _popup_count, _popup_movable
+        _popup_movable = bool(popup_movable_var.get())
+        _pretranslate_enabled = bool(pretranslate_var.get())
+        _popup_hide_after = next((k for k, label in POPUP_HIDE_CHOICES.items() if label == popup_hide_var.get()),
+                                 _popup_hide_after)
+        _popup_count = int(popup_count_var.get())
+        _save_config(pretranslate=_pretranslate_enabled, popup_hide_after=_popup_hide_after,
+                     popup_count=_popup_count, popup_movable=_popup_movable)
 
-        try:
-            new_paste_threshold = max(0, min(5000, int(paste_var.get().strip())))
-        except ValueError:
-            messagebox.showerror("Paste threshold", "Please enter a whole number (0 or more).")
-            paste_var.set(str(_paste_threshold))
-        else:
-            if new_paste_threshold != _paste_threshold:
-                _paste_threshold = new_paste_threshold
-                _save_config(paste_threshold=_paste_threshold)
-
-        global _guard_enabled, _guard_clear_field, _guard_apps
+        global _guard_enabled, _guard_apps
         new_guard_apps = {exe for exe, var in guard_app_vars.items() if var.get()}
         new_guard_apps |= _guard_parse_apps(guard_extra_var.get())
-        if (guard_block_var.get() != _guard_enabled or guard_clear_var.get() != _guard_clear_field
-                or new_guard_apps != _guard_apps):
+        if guard_block_var.get() != _guard_enabled or new_guard_apps != _guard_apps:
             _guard_enabled = bool(guard_block_var.get())
-            _guard_clear_field = bool(guard_clear_var.get())
             _guard_apps = new_guard_apps
-            _save_config(guard_block_arabic=_guard_enabled, guard_clear_field=_guard_clear_field,
-                         guard_apps=sorted(_guard_apps))
+            _save_config(guard_block_arabic=_guard_enabled, guard_apps=sorted(_guard_apps))
             _guard_start()     # no-op if already running or switched off
 
-        new_rules, bad_rule_lines = _parse_app_speed_rules(app_rules_text.get("1.0", "end"))
-        if bad_rule_lines:
-            messagebox.showerror(
-                "Typing speed per program",
-                "These lines were not understood, so the list was NOT changed:\n\n"
-                + "\n".join(bad_rule_lines)
-                + "\n\nUse:  program.exe = safe   (speeds: turbo / normal / safe)")
-        elif new_rules != _app_speed_rules:
-            _app_speed_rules = new_rules
-            _save_config(app_speed_rules=_app_speed_rules)
+        global _emulator_erase_speed
+        new_erase_speed = next((k for k, label in EMULATOR_ERASE_SPEEDS.items()
+                                if label == erase_speed_var.get()), _emulator_erase_speed)
+        if new_erase_speed != _emulator_erase_speed:
+            _emulator_erase_speed = new_erase_speed
+            _save_config(emulator_erase_speed=new_erase_speed)
 
         new_engine = engine_var.get().strip().lower() or _translate_engine
         if new_engine != _translate_engine:
@@ -4946,63 +5225,45 @@ def _open_settings_window():
             _custom_provider_selected = new_custom_provider_selected
             _save_config(custom_provider_selected=new_custom_provider_selected)
 
-
-
-        if _translate_engine == "claude" and not _claude_api_key:
-            messagebox.showwarning(
-                "Missing API key",
-                "You selected the 'claude' engine but no API key is set. "
-                "Paste your key above, or pick a different engine."
-            )
-        elif _translate_engine == "gemini" and not _gemini_api_key:
-            messagebox.showwarning(
-                "Missing API key",
-                "You selected the 'gemini' engine but no API key is set. "
-                "Paste your key above, or pick a different engine."
-            )
-        elif _translate_engine == "deepl" and not _deepl_api_key:
-            messagebox.showwarning(
-                "Missing API key",
-                "You selected the 'deepl' engine but no API key is set. "
-                "Paste your key above, or pick a different engine."
-            )
-        elif _translate_engine == "custom" and (
-            not _custom_provider_selected or _custom_provider_selected not in _custom_providers
-        ):
-            messagebox.showwarning(
-                "Missing provider",
-                "You selected the 'custom' engine but no AI provider is set up. "
-                "Press '+ Add' above to add one, or pick a different engine."
-            )
-        else:
-            messagebox.showinfo("Settings", "Settings applied and saved as default.")
-
-        # Re-check: hide the Quick fix button if the engine is OK now,
-        # otherwise show what is still missing.
-        _still = _engine_setup_problem()
-        if _still:
-            _set_quick_fix(ACTION_SETTINGS, _still, "Open Settings > Engine and add the API key / provider.")
+        # Re-check: hide the Quick fix button if the engine is OK now, otherwise show what is still missing.
+        still = _engine_setup_problem()
+        if still:
+            fix = L("الإعدادات ← الترجمة: حط المفتاح أو ضيف المزوّد.", "Settings > Translation: add the key / provider.")
+            _set_quick_fix(ACTION_SETTINGS, still, fix)
+            messagebox.showwarning(L("المحرك ناقصه حاجة", "The engine needs something"), f"{still}\n{fix}", parent=win)
         else:
             _set_quick_fix(ACTION_NONE)
-        # Keep the main window's info block in sync with what was just saved
         _refresh_main_window()
         _usage_alert_level = 0
         _refresh_usage(force=True)  # engine/key may have changed: re-read usage
+        _ai_warmup_soon(force=True)
         _log_event("INFO", "Settings applied",
                    f"Engine: {_engine_display_name()}, "
                    f"trigger: {_trigger_key.upper()}, popup: {_popup_trigger_key.upper()}, "
-                   f"select: {_select_trigger_key.upper()}, speed: {_typing_speed_profile}, "
+                   f"select: {_select_trigger_key.upper()}, "
                    f"target language: {TARGET_LANGUAGE_CODE_TO_NAME.get(_target_language, _target_language)}", "")
+        save_button.config(text=L("اتحفظ ✓", "Saved ✓"))
+        win.after(1500, lambda: save_button.config(text=L("حفظ", "Save")) if save_button.winfo_exists() else None)
 
-    button_row = tk.Frame(win)
-    button_row.pack(pady=15)
+        new_language = next((k for k, label in UI_LANGUAGES.items() if label == language_var.get()), _ui_lang)
+        if new_language != _ui_lang:
+            _save_config(ui_language=new_language)      # the counter sees this and restarts itself too
+            if messagebox.askyesno("اللغة  /  Language",
+                                   "نعيد تشغيل البرنامج دلوقتي عشان اللغة تتغيّر؟\n\n"
+                                   "Restart the program now to change the language?", parent=win):
+                _restart_program()
+
     def on_close():
         global _settings_window
         _settings_window = None
         win.destroy()
 
-    tk.Button(button_row, text="Apply", width=12, command=on_apply).pack(side="left", padx=5)
-    tk.Button(button_row, text="Close", width=12, command=on_close).pack(side="left", padx=5)
+    save_button = tk.Button(button_row, text=L("حفظ", "Save"), command=on_apply)
+    _style_button(save_button, "primary", font=("Segoe UI", 11, "bold"))
+    save_button.grid(row=0, column=1 if UI_RTL else 0, sticky="ew", padx=5, ipady=5)
+    close_button = tk.Button(button_row, text=L("قفل", "Close"), command=on_close)
+    _style_button(close_button, "neutral", font=("Segoe UI", 11, "bold"))
+    close_button.grid(row=0, column=0 if UI_RTL else 1, sticky="ew", padx=5, ipady=5)
     win.protocol("WM_DELETE_WINDOW", on_close)
     _theme_apply_to(win)
 
@@ -5023,11 +5284,8 @@ _quick_fix_button = None
 _quick_fix_action = ACTION_NONE
 _enable_button = None
 _tray_hint_shown = False
-_header_subtitle_label = None
 _state_label = None
-_theme_button = None
 _dyn_frame = None        # holds the usage block + the Quick fix button
-_actions_row = None
 _quick_vars = {}         # "engine"/"tone"/"language"/"speed" -> StringVar
 _quick_combos = {}       # same keys -> ttk.Combobox
 
@@ -5196,6 +5454,9 @@ def _configure_ttk(pal):
                       background=[("active", pal["button_active"])])
         else:
             style.theme_use(_orig_ttk_theme)
+        # Tabs begin on the side where reading begins (right in Arabic).
+        style.configure("Start.TNotebook", tabposition="ne" if UI_RTL else "nw")
+        style.configure("Start.TNotebook.Tab", padding=(12, 5), font=("Segoe UI", 9, "bold"))
     except Exception as e:
         safe_print(f"[WARNING] Could not style the tabs/dropdowns: {e}")
 
@@ -5243,7 +5504,10 @@ def _theme_walk(widget, pal):
         if fg:
             _cfg(widget, fg=fg)
     elif cls == "Button":
-        if role in _BUTTON_ROLES:
+        if role == "log":
+            _cfg(widget, bg=pal["log"], fg=pal["muted"], activebackground=pal["button_active"],
+                 activeforeground=pal["fg"])
+        elif role in _BUTTON_ROLES:
             _paint_button(widget)
         else:
             _cfg(widget, bg=pal["button"], activebackground=pal["button_active"],
@@ -5324,8 +5588,6 @@ def _apply_theme():
                     widget.tag_config(level, foreground=pal[key])
                 except tk.TclError:
                     pass
-    if _theme_button is not None and _theme_button.winfo_exists():
-        _theme_button.config(text="☀  Light" if _theme_name == "dark" else "☾  Dark")
     _draw_usage_bar()
 
 
@@ -5351,41 +5613,19 @@ def _engine_display_name() -> str:
     return _translate_engine
 
 
-def _header_subtitle_text() -> str:
-    lang_name = TARGET_LANGUAGE_CODE_TO_NAME.get(_target_language, _target_language)
-    return f"Arabic ↔ {lang_name}, anywhere you type  ·  v{APP_VERSION}"
-
-
 def _current_info_text() -> str:
     """One compact line with the hotkeys (the dropdowns above show engine/tone/language/speed)."""
-    lang_name = TARGET_LANGUAGE_CODE_TO_NAME.get(_target_language, _target_language)
-    return (
-        f"Arabic → {lang_name}: {_trigger_key.upper()}   ·   "
-        f"Popup: {_popup_trigger_key.upper()} ({'ON' if _popup_auto_mode else 'OFF'})   ·   "
-        f"Selected text: {_select_trigger_key.upper()}   ·   "
-        f"Copy from screen: {_ocr_trigger_key.upper()}"
-    )
+    popup_state = L("شغّالة", "ON") if _popup_auto_mode else L("مقفولة", "OFF")
+    parts = [(_trigger_key, L("ترجمة", "Translate")),
+             (_popup_trigger_key, L(f"المنسوخ ({popup_state})", f"Copied ({popup_state})")),
+             (_select_trigger_key, L("المحدد", "Selected")),
+             (_ocr_trigger_key, L("من الشاشة", "Screen"))]
+    if UI_RTL:
+        return _bidi("   ·   ".join(f"{_unbidi(name)} {key.upper()}" for key, name in parts))
+    return "   ·   ".join(f"{key.upper()} {name}" for key, name in parts)
 
 
 # ---- Quick controls (the 4 dropdowns on the main window) ----
-def _engine_choices() -> list:
-    """Every built-in engine, plus each saved custom provider by its own name."""
-    choices = [e for e in ENGINE_PRESETS if e != "custom"]
-    if _custom_providers:
-        choices += [f"custom ({name})" for name in _custom_providers]
-    else:
-        choices.append("custom")
-    return choices
-
-
-def _engine_current_choice() -> str:
-    if _translate_engine == "custom":
-        if _custom_provider_selected in _custom_providers:
-            return f"custom ({_custom_provider_selected})"
-        return "custom"
-    return _translate_engine
-
-
 def _engine_setup_problem() -> str:
     """Why the current engine can't work yet (missing key / provider), or ''."""
     if _translate_engine == "claude" and not _claude_api_key:
@@ -5406,52 +5646,13 @@ def _sync_quick_controls():
     if not _quick_combos:
         return
     try:
-        _quick_combos["engine"]["values"] = _engine_choices()
-        _quick_vars["engine"].set(_engine_current_choice())
-        _quick_combos["tone"]["values"] = TONE_ORDER
-        _quick_vars["tone"].set(_translation_tone)
-        _quick_combos["language"]["values"] = TARGET_LANGUAGE_NAMES
-        _quick_vars["language"].set(TARGET_LANGUAGE_CODE_TO_NAME.get(_target_language, _target_language))
-        _quick_combos["speed"]["values"] = list(TYPING_SPEED_PRESETS.keys())
-        _quick_vars["speed"].set(_typing_speed_profile)
+        _quick_combos["tone"]["values"] = [TONE_LABELS[t] for t in TONE_ORDER]
+        _quick_vars["tone"].set(TONE_LABELS[_translation_tone])
+        _quick_combos["language"]["values"] = list(TARGET_LANGUAGE_LABELS.values())
+        _quick_vars["language"].set(TARGET_LANGUAGE_LABELS.get(_target_language, _target_language))
         _quick_combos["arabic_style"]["values"] = list(ARABIC_STYLES.values())
         _quick_vars["arabic_style"].set(ARABIC_STYLES[_arabic_style])
-        _quick_combos["erase_mode"]["values"] = list(ERASE_MODES.values())
-        _quick_vars["erase_mode"].set(ERASE_MODES[_erase_mode])
     except tk.TclError:
-        pass
-
-
-def _apply_engine_choice(choice: str):
-    """Switch engine (and custom provider) right away and save it. Tk main thread only."""
-    global _translate_engine, _custom_provider_selected, _usage_alert_level
-    choice = (choice or "").strip()
-    if not choice:
-        return
-    if choice.startswith("custom (") and choice.endswith(")"):
-        new_engine, new_provider = "custom", choice[len("custom ("):-1]
-    else:
-        new_engine, new_provider = choice, _custom_provider_selected
-    if new_engine == _translate_engine and new_provider == _custom_provider_selected:
-        return
-    _translate_engine = new_engine
-    _custom_provider_selected = new_provider
-    _save_config(translate_engine=new_engine, custom_provider_selected=new_provider)
-    _usage_alert_level = 0
-    _refresh_usage(force=True)  # the usage meter belongs to the engine/provider
-    _ai_warmup_soon(force=True)
-    problem = _engine_setup_problem()
-    if problem:
-        _report_warning("Engine needs setup", problem,
-                        "Open Settings > Engine and add the API key / provider.", ACTION_SETTINGS)
-    else:
-        _set_quick_fix(ACTION_NONE)  # the new engine is fully set up
-    _log_event("INFO", "Engine changed", f"Engine: {_engine_display_name()}", "")
-    _refresh_main_window()
-    try:
-        if _tray_icon is not None:
-            _tray_icon.update_menu()
-    except Exception:
         pass
 
 
@@ -5470,24 +5671,13 @@ def _apply_tone_choice(tone: str):
         pass
 
 
-def _apply_language_choice(language_name: str):
+def _apply_language_choice(code: str):
     global _target_language
-    code = TARGET_LANGUAGE_NAME_TO_CODE.get((language_name or "").strip())
-    if code and code != _target_language:
+    language_name = TARGET_LANGUAGE_CODE_TO_NAME.get(code, "")
+    if language_name and code != _target_language:
         _target_language = code
         _save_config(target_language=code)
         _log_event("INFO", "Target language changed", f"Now: Arabic ↔ {language_name}", "")
-    _refresh_main_window()
-
-
-def _apply_speed_choice(profile: str):
-    global _typing_speed_profile, _key_delay
-    profile = (profile or "").strip().lower()
-    if profile in TYPING_SPEED_PRESETS and profile != _typing_speed_profile:
-        _typing_speed_profile = profile
-        _key_delay = TYPING_SPEED_PRESETS[profile]
-        _save_config(typing_speed_profile=profile)
-        _log_event("INFO", "Typing speed changed", f"Typing speed is now: {profile}", "")
     _refresh_main_window()
 
 
@@ -5498,18 +5688,12 @@ def _on_quick_control_changed(name: str):
         _quick_combos[name].selection_clear()
     except tk.TclError:
         pass
-    if name == "engine":
-        _apply_engine_choice(value)
-    elif name == "tone":
-        _apply_tone_choice(value)
+    if name == "tone":
+        _apply_tone_choice(next((t for t, label in TONE_LABELS.items() if label == value), ""))
     elif name == "language":
-        _apply_language_choice(value)
-    elif name == "speed":
-        _apply_speed_choice(value)
+        _apply_language_choice(next((c for c, label in TARGET_LANGUAGE_LABELS.items() if label == value), ""))
     elif name == "arabic_style":
         _apply_arabic_style(ARABIC_STYLE_BY_LABEL.get(value, ""))
-    elif name == "erase_mode":
-        _apply_erase_mode(ERASE_MODE_BY_LABEL.get(value, ""))
 
 
 def _apply_arabic_style(style: str):
@@ -5519,8 +5703,8 @@ def _apply_arabic_style(style: str):
         _save_config(arabic_style=style)
         _log_event("INFO", "Arabic style changed", f"Arabic: {ARABIC_STYLES[style]}", "")
         if _translate_engine not in ("claude", "gemini", "custom", "deepl"):
-            _report_warning("Arabic style", "الاختيار ده بيشتغل مع Gemini و Claude والمحرك المخصص بس.",
-                            f"المحرك الحالي ({_translate_engine}) بيترجم لعربي فصحى دايمًا.", ACTION_NONE)
+            _report_warning("Arabic style", L("الاختيار ده بيشتغل مع Gemini و Claude والمحرك المخصص بس.", "This choice works with Gemini, Claude and the custom engine only."),
+                            L(f"المحرك الحالي ({_translate_engine}) بيترجم لعربي فصحى دايمًا.", f"The current engine ({_translate_engine}) always gives formal Arabic."), ACTION_NONE)
     _refresh_main_window()
     try:
         if _tray_icon is not None:
@@ -5529,26 +5713,15 @@ def _apply_arabic_style(style: str):
         pass
 
 
-def _apply_erase_mode(mode: str):
-    global _erase_mode
-    if mode in ERASE_MODES and mode != _erase_mode:
-        _erase_mode = mode
-        _save_config(erase_mode=mode)
-        _log_event("INFO", "Erase mode changed", f"المسح واللصق: {ERASE_MODES[mode]}", "")
-    _refresh_main_window()
-
-
 _guard_button = None
-_target_info_var = None
-_last_target_text = [""]
 
 
 def _refresh_guard_button():
     """Text + color of the main-window switch that blocks untranslated Arabic."""
     if _guard_button is None:
         return
-    _guard_button.config(text="🛡  منع إرسال العربي:  شغّال ✔" if _guard_enabled
-                         else "🛡  منع إرسال العربي:  مقفول ✖")
+    _guard_button.config(text=L("✔  منع إرسال العربي: شغّال", "✔  Block sending Arabic: ON") if _guard_enabled
+                         else L("✖  منع إرسال العربي: مقفول", "✖  Block sending Arabic: OFF"))
     _guard_button._theme_role = "start" if _guard_enabled else "stop"
     _paint_button(_guard_button)
 
@@ -5560,9 +5733,9 @@ def _toggle_guard(icon=None, item=None):
     _save_config(guard_block_arabic=_guard_enabled)
     if _guard_enabled:
         _guard_start()          # the hooks only exist if they were started once
-    state = "شغّال" if _guard_enabled else "مقفول"
+    state = L("شغّال", "ON") if _guard_enabled else L("مقفول", "OFF")
     safe_print(f"[INFO] Arabic-send guard {state}.")
-    _log_event("INFO", "منع إرسال العربي", state, "")
+    _log_event("INFO", L("منع إرسال العربي", "Block sending Arabic"), state, "")
     _refresh_ui()
 
 
@@ -5589,7 +5762,7 @@ def _emulator_kind_name(ident: dict) -> str:
                        ("memu", "MEmu"), ("mumu", "MuMu"), ("nox", "Nox"), ("gameloop", "GameLoop")):
         if hint in path:
             return name
-    return exe.replace(".exe", "") or "محاكي"
+    return exe.replace(".exe", "") or L("محاكي", "Emulator")
 
 
 def _list_emulator_windows() -> list:
@@ -5701,7 +5874,7 @@ def _window_icon_image(hwnd: int, size: int = 22):
             gdi32.DeleteDC(mem)
             user32.ReleaseDC(None, screen)
         image = Image.frombuffer("RGBA", (draw, draw), raw, "raw", "BGRA", 0, 1)
-        if max(image.getchannel("A").getdata()) == 0:          # old icon without transparency info
+        if image.getchannel("A").getextrema()[1] == 0:          # old icon without transparency info
             image.putalpha(255)
         return ImageTk.PhotoImage(image.resize((size, size), Image.LANCZOS))
     except Exception:
@@ -5715,40 +5888,32 @@ def _render_emulator_cards(windows: list, last_hwnd):
     for child in frame.winfo_children():
         child.destroy()
     if not windows:
-        tk.Label(frame, text="●  مفيش محاكي مفتوح", font=("Segoe UI", 9), fg="gray",
-                 anchor="w").pack(side="top", fill="x")
+        tk.Label(frame, text=L("●  مفيش محاكي مفتوح", "●  No emulator is open"), font=("Segoe UI", 10), fg="gray",
+                 anchor=START_ANCHOR).pack(side="top", fill="x", pady=6)
         _theme_apply_to(frame)
         return
     icons = _emu_cards_state["icons"]
     for hwnd, ident in windows:
         is_last = hwnd == last_hwnd
-        card = tk.Frame(frame, highlightthickness=1,
-                        highlightbackground="#2ea043" if is_last else "#5a5f66",
-                        highlightcolor="#2ea043" if is_last else "#5a5f66")
-        card.pack(side="top", fill="x", pady=(0, 3))
+        border = "#2ea043" if is_last else _THEMES[_theme_name]["border"]
+        card = tk.Frame(frame, highlightthickness=1, highlightbackground=border, highlightcolor=border)
+        card.pack(side="top", fill="x", pady=(0, 5))
         icon = icons.get(hwnd)
         if icon is None:
             icon = _window_icon_image(hwnd)
             icons[hwnd] = icon if icon is not None else False
         if icon:
-            tk.Label(card, image=icon).pack(side="left", padx=(6, 6), pady=3)
+            tk.Label(card, image=icon).pack(side=START, padx=9, pady=5)
         else:
-            tk.Label(card, text="▣", font=("Segoe UI", 12)).pack(side="left", padx=(6, 6), pady=3)
-        tk.Label(card, text=(ident.get("title") or "?")[:24], font=("Segoe UI", 10, "bold"),
-                 anchor="w").pack(side="left")
-        tk.Label(card, text=_emulator_kind_name(ident), font=("Segoe UI", 8), fg="gray").pack(
-            side="left", padx=(6, 0))
-        status = tk.Label(card, text="●  متصل" + ("  ·  آخر واحد" if is_last else ""),
-                          font=("Segoe UI", 8, "bold"), fg="#2ea043")
-        _theme_skip.add(str(status))
-        status.pack(side="right", padx=(0, 8))
+            tk.Label(card, text="▣", font=("Segoe UI", 12)).pack(side=START, padx=9, pady=5)
+        tk.Label(card, text=(ident.get("title") or "?")[:22], font=("Segoe UI", 11, "bold")).pack(side=START)
+        tk.Label(card, text=_emulator_kind_name(ident), font=("Segoe UI", 9), fg="gray").pack(side=START, padx=8)
+        status = tk.Label(card, text=(L("●  متصل · آخر واحد", "●  Connected · last used") if is_last
+                                      else L("●  متصل", "●  Connected")),
+                          font=("Segoe UI", 9, "bold"), fg="#2ea043", bg=_THEMES[_theme_name]["bg"])
+        _theme_skip.add(str(status))            # keeps its green; its background is set just above
+        status.pack(side=END, padx=9)
     _theme_apply_to(frame)
-    for card in frame.winfo_children():          # the theme recolours borders: put the green one back
-        try:
-            if str(card.cget("highlightcolor")) == "#2ea043":
-                card.config(highlightbackground="#2ea043")
-        except tk.TclError:
-            pass
 
 
 def _poll_target_window(root):
@@ -5783,14 +5948,12 @@ def _refresh_main_window():
     if _info_var is not None:
         _info_var.set(_current_info_text())
     if _enable_button is not None:
-        _enable_button.config(text="Disable" if _enabled else "Enable")
+        _enable_button.config(text=L("إيقاف", "Turn off") if _enabled else L("تشغيل", "Turn on"))
         _enable_button._theme_role = "stop" if _enabled else "start"
         _paint_button(_enable_button)
     if _state_label is not None:
-        _state_label.config(text="●  Enabled" if _enabled else "●  Disabled",
+        _state_label.config(text=L("●  شغّال", "●  On") if _enabled else L("●  واقف", "●  Off"),
                             fg="#7ee2a8" if _enabled else "#ffb4a8")
-    if _header_subtitle_label is not None:
-        _header_subtitle_label.config(text=_header_subtitle_text())
     _refresh_guard_button()
     _sync_quick_controls()
 
@@ -5828,40 +5991,37 @@ def _log_event_on_main_thread(level: str, where: str, cause: str, quick_fix: str
         if _translations_log_widget is not None and _translations_log_widget.winfo_exists():
             widget = _translations_log_widget
             widget.config(state="normal")
-            widget.insert("end", f"[{stamp}] {where}\n", level)
-
-            star_btn = tk.Button(
-                widget, text="⭐", font=("Segoe UI", 9), relief="flat", cursor="hand2",
-                command=lambda text=cause: _add_favorite(text),
-            )
-            widget.window_create("end", window=star_btn)
-            _theme_apply_to(star_btn)
-
-            # Copy button: puts this translation on the clipboard with one click
-            copy_btn = tk.Button(
-                widget, text="📋", font=("Segoe UI", 9), relief="flat", cursor="hand2",
-                command=lambda text=cause: _copy_translation_to_clipboard(text),
-            )
-            widget.window_create("end", window=copy_btn)
-            _theme_apply_to(copy_btn)
-            widget.insert("end", f"  {cause}\n\n")
-            widget.see("end")
+            # newest on top: written from the last piece to the first
+            shown_ltr = not _AR_RE.search(cause)
+            widget.insert("1.0", f"  {cause if shown_ltr else _bidi(cause)}\n\n")
+            for symbol, command in (("📋", _copy_translation_to_clipboard), ("☆", _add_favorite)):
+                button = tk.Button(widget, text=symbol, font=("Segoe UI", 9), relief="flat", bd=0, cursor="hand2",
+                                   highlightthickness=0, padx=3, pady=0,
+                                   command=lambda c=command, text=cause: c(text))
+                button._theme_role = "log"
+                widget.window_create("1.0", window=button, padx=1)
+                _theme_apply_to(button)
+            took = re.fullmatch(r"waited ([\d.]+) s", quick_fix or "")
+            took = f"   ·   {took.group(1)}s" if took else ""
+            widget.insert("1.0", f"{stamp}{took}\n", level)
+            if int(widget.index("end-1c").split(".")[0]) > 1500:       # keep the window light
+                widget.delete("1200.0", "end")
+            widget.see("1.0")
             widget.config(state="disabled")
     else:
         if _errors_log_widget is not None and _errors_log_widget.winfo_exists():
             widget = _errors_log_widget
             widget.config(state="normal")
-            widget.insert("end", f"[{stamp}] {level} - {where}\n", level)
-            if cause:
-                widget.insert("end", f"    {cause}\n")
-            if quick_fix:
-                widget.insert("end", f"    → Fix: {quick_fix}\n")
-            widget.insert("end", "\n")
-            widget.see("end")
+            text = "\n".join(_wrap(T(part), ("Segoe UI", 9), 470) for part in (cause, quick_fix) if part)
+            widget.insert("1.0", f"{text}\n\n" if text else "\n", "body")
+            widget.insert("1.0", f"{stamp}   {T(where)}\n", level)     # newest on top
+            if int(widget.index("end-1c").split(".")[0]) > 1500:
+                widget.delete("1200.0", "end")
+            widget.see("1.0")
             widget.config(state="disabled")
 
     if _status_var is not None:
-        _status_var.set(f"{level}: {where}" if level != "OK" else f"OK - {where}")
+        _status_var.set(T(where))
 
 
 def _copy_translation_to_clipboard(text: str):
@@ -5908,8 +6068,7 @@ def _refresh_favorites_widget():
 
     if not _favorites:
         tk.Label(
-            _favorites_list_frame, text="No favorites yet - press ⭐ next to a\ntranslation in the "
-            "Translations tab to add one.",
+            _favorites_list_frame, text=L("لسه مفيش مفضلة - دوس ☆ جنب أي ترجمة.", "No favorites yet - press ☆ next to a translation."),
             font=("Segoe UI", 9), fg="gray", justify="left", anchor="w",
         ).pack(anchor="w", padx=8, pady=8)
         _theme_apply_to(_favorites_list_frame)
@@ -5952,9 +6111,9 @@ def _set_quick_fix_on_main_thread(action, cause: str = "", fix: str = ""):
     if _quick_fix_button is None or not _quick_fix_button.winfo_exists():
         return
     labels = {
-        ACTION_RETRY: "Click here: translate again",
-        ACTION_RESTART: "Click here: restart the program",
-        ACTION_SETTINGS: "Click here: open Settings",
+        ACTION_RETRY: L("دوس هنا: ترجم تاني", "Click here: translate again"),
+        ACTION_RESTART: L("دوس هنا: أعد تشغيل البرنامج", "Click here: restart the program"),
+        ACTION_SETTINGS: L("دوس هنا: افتح الإعدادات", "Click here: open Settings"),
     }
     colors = {ACTION_RETRY: "#d9822b", ACTION_RESTART: "#c0392b", ACTION_SETTINGS: "#d9822b"}
     if action in labels:
@@ -5962,16 +6121,17 @@ def _set_quick_fix_on_main_thread(action, cause: str = "", fix: str = ""):
             text = " ".join(str(text or "").split())
             return text if len(text) <= limit else text[:limit - 1] + "…"
         lines = []
+        font = ("Segoe UI", 9, "bold")
         if cause:
-            lines.append("⚠ Problem: " + _short(cause, 220))
-        if fix:
-            lines.append("✔ Solution: " + _short(fix, 260))
-        lines.append("👉 " + labels[action] + "   (right-click to dismiss)")
+            lines.append(_wrap("⚠  " + _short(_unbidi(T(cause)), 220), font, 490))
+        if fix and action != ACTION_SETTINGS:
+            lines.append(_wrap("✔  " + _short(_unbidi(T(fix)), 260), font, 490))
+        lines.append(_wrap(f"👉  {_unbidi(labels[action])}   " + L("(كليك يمين يخفيها)", "(right-click hides this)"),
+                           font, 490))
         _quick_fix_button.config(text="\n".join(lines), bg=colors[action],
                                  activebackground=colors[action], fg="white",
                                  activeforeground="white", state="normal",
-                                 wraplength=560, justify="left", anchor="w",
-                                 font=("Segoe UI", 9, "bold"))
+                                 justify=START, anchor=START_ANCHOR, font=font, padx=12)
         if not _quick_fix_button.winfo_manager():
             _quick_fix_button.pack(side="top", fill="x", padx=14, pady=(0, 8), ipady=3)
     else:
@@ -6071,37 +6231,28 @@ def _popup_more_menu(button, menu):
 
 
 def _build_main_window(root):
-    """Fill the Tk root with the main window's contents."""
+    """Fill the Tk root with the main window's contents (1.0.39: the simple layout)."""
     global _status_var, _info_var, _translations_log_widget, _errors_log_widget
     global _favorites_list_frame, _quick_fix_button, _enable_button, _window_visible
-    global _header_subtitle_label, _state_label, _theme_button, _dyn_frame, _actions_row
+    global _state_label, _dyn_frame
     global _usage_frame, _usage_title_var, _usage_detail_var, _usage_canvas
-    global _guard_button, _target_info_var
+    global _guard_button, _emu_cards_frame
 
     root.title(APP_NAME)
-    root.geometry("620x600")
-    root.minsize(560, 520)
+    root.geometry("560x640")
+    root.minsize(500, 520)
+    pad = 16
 
     # ---- Header (keeps its blue in both modes) ----
     header = tk.Frame(root, bg="#0f5d8c")
     header.pack(fill="x")
     _theme_skip.add(str(header))
-    header_left = tk.Frame(header, bg="#0f5d8c")
-    header_left.pack(side="left", fill="x", expand=True)
-    tk.Label(header_left, text=APP_NAME, font=("Segoe UI", 14, "bold"),
-             fg="white", bg="#0f5d8c").pack(anchor="w", padx=14, pady=(10, 0))
-    _header_subtitle_label = tk.Label(header_left, text=_header_subtitle_text(),
-                                      font=("Segoe UI", 9), fg="#cde6f5", bg="#0f5d8c")
-    _header_subtitle_label.pack(anchor="w", padx=14, pady=(0, 10))
-    header_right = tk.Frame(header, bg="#0f5d8c")
-    header_right.pack(side="right", padx=12)
-    _state_label = tk.Label(header_right, text="", font=("Segoe UI", 9, "bold"),
-                            fg="white", bg="#0f5d8c")
-    _state_label.pack(side="top", anchor="e", pady=(10, 3))
-    _theme_button = tk.Button(header_right, text="", font=("Segoe UI", 9), fg="white",
-                              bg="#1b78ad", activebackground="#2a8bc4", activeforeground="white",
-                              relief="flat", cursor="hand2", padx=8, command=_toggle_theme)
-    _theme_button.pack(side="top", anchor="e")
+    tk.Label(header, text=APP_NAME, font=("Segoe UI", 15, "bold"), fg="white", bg="#0f5d8c").pack(
+        side=START, padx=(pad if not UI_RTL else 0, pad if UI_RTL else 0), pady=9)
+    tk.Label(header, text=f"v{APP_VERSION}", font=("Segoe UI", 9), fg="#cde6f5", bg="#0f5d8c").pack(
+        side=START, padx=8, pady=(5, 0))
+    _state_label = tk.Label(header, text="", font=("Segoe UI", 10, "bold"), fg="white", bg="#0f5d8c")
+    _state_label.pack(side=END, padx=pad)
 
     # ---- "New version" strip (hidden until an update is found) ----
     global _update_banner, _update_banner_label, _update_banner_anchor
@@ -6109,12 +6260,12 @@ def _build_main_window(root):
     _update_banner = tk.Frame(root, bg=_banner_bg, cursor="hand2")
     _theme_skip.add(str(_update_banner))   # keeps its own green in both modes
     _update_banner_label = tk.Label(_update_banner, text="", font=("Segoe UI", 10, "bold"),
-                                    fg="white", bg=_banner_bg, anchor="w", padx=14, pady=7,
+                                    fg="white", bg=_banner_bg, anchor=START_ANCHOR, padx=14, pady=7,
                                     cursor="hand2")
-    _update_banner_label.pack(side="left", fill="x", expand=True)
     _banner_close = tk.Label(_update_banner, text="✕", font=("Segoe UI", 10, "bold"),
                              fg="white", bg=_banner_bg, padx=12, pady=7, cursor="hand2")
-    _banner_close.pack(side="right")
+    _banner_close.pack(side=END)
+    _update_banner_label.pack(side=START, fill="x", expand=True)
     _update_banner_anchor = header
 
     def _banner_color(color):
@@ -6126,66 +6277,74 @@ def _build_main_window(root):
         w.bind("<Leave>", lambda e: _banner_color(_banner_bg))
     _banner_close.bind("<Button-1>", lambda e: _hide_update_banner(dismiss=True))
 
-    # ---- Live status line ----
-    _status_var = tk.StringVar(value="Running - no problems so far.")
-    tk.Label(root, textvariable=_status_var, font=("Segoe UI", 10, "bold"),
-             anchor="w", justify="left", wraplength=580).pack(fill="x", padx=14, pady=(10, 6))
+    # ---- "block untranslated Arabic" switch ----
+    _guard_button = tk.Button(root, text="", command=_toggle_guard)
+    _style_button(_guard_button, "start", font=("Segoe UI", 11, "bold"))
+    _guard_button.pack(fill="x", padx=pad, pady=(14, 8), ipady=6)
+    _tooltip(_guard_button, lambda: _help_text("guard_block"))
 
-    # ---- 1.0.31: "block untranslated Arabic" switch - always visible, not hidden in Settings ----
-    guard_frame = tk.Frame(root)
-    guard_frame.pack(fill="x", padx=14, pady=(0, 6))
-    _guard_button = tk.Button(guard_frame, text="", command=_toggle_guard)
-    _style_button(_guard_button, "start", font=("Segoe UI", 10, "bold"))
-    _guard_button.pack(side="left", ipady=4, ipadx=10)
-    tk.Label(guard_frame, text="بيمنع إرسال الرسالة وهي لسه عربي، وبيترجمها الأول",
-             font=("Segoe UI", 8), fg="gray").pack(side="left", padx=10)
-    _target_info_var = tk.StringVar(value="")
+    # ---- one small card per open emulator window (logo, name, "connected") + "pick a window" ----
     target_frame = tk.Frame(root)
-    target_frame.pack(fill="x", padx=14, pady=(0, 6))
-    emu_pick_button = tk.Button(target_frame, text="＋  اختار نافذة المحاكي", command=_pick_emulator_from_main)
-    _style_button(emu_pick_button, "primary", font=("Segoe UI", 9, "bold"))
-    emu_pick_button.pack(side="right", ipady=3, ipadx=6)
-    _new_tag(target_frame, "emu_pick_main", [emu_pick_button], side="right", padx=(0, 6))
-    # 1.0.38: one small card per open emulator window (logo, name, "connected"), instead of a text line.
-    global _emu_cards_frame
+    target_frame.pack(fill="x", padx=pad, pady=(0, 8))
+    emu_pick_button = tk.Button(target_frame, text="＋", width=2, command=_pick_emulator_from_main)
+    _style_button(emu_pick_button, "primary", font=("Segoe UI", 13, "bold"))
+    emu_pick_button.pack(side=END, padx=(8 if not UI_RTL else 0, 8 if UI_RTL else 0), ipady=1)
+    _tooltip(emu_pick_button, L("اختار نافذة المحاكي: لو المحاكي بتاعك مش ظاهر هنا، دوس وبعدين دوس على نافذته.",
+                                "Pick an emulator window: if yours is not shown here, click this, then click its window."))
     _emu_cards_frame = tk.Frame(target_frame)
-    _emu_cards_frame.pack(side="left", fill="x", expand=True)
+    _emu_cards_frame.pack(side=START, fill="x", expand=True)
 
-    # ---- Quick controls: the things you change often, applied instantly ----
+    # ---- the three things that are changed often, applied instantly ----
     quick = tk.Frame(root)
-    quick.pack(fill="x", padx=14, pady=(0, 4))
-    quick.columnconfigure(0, weight=1, uniform="quick")
-    quick.columnconfigure(1, weight=1, uniform="quick")
+    quick.pack(fill="x", padx=pad)
     specs = [
-        ("engine", "Engine", "engine"),
-        ("tone", "Tone", "tone"),
-        ("language", "Target language", "target_language"),
-        ("speed", "Typing speed", "speed"),
-        ("arabic_style", "العربي (لما تترجم لعربي)", "arabic_style"),
-        ("erase_mode", "المسح واللصق", "erase_mode"),
+        ("tone", L("الأسلوب", "Tone"), "tone"),
+        ("language", L("لغة الترجمة", "Translate to"), "target_language"),
+        ("arabic_style", L("العربي", "Arabic style"), "arabic_style"),
     ]
     for index, (name, label_text, help_key) in enumerate(specs):
-        column = index % 2
+        column = len(specs) - 1 - index if UI_RTL else index
+        quick.columnconfigure(column, weight=1, uniform="quick")
         cell = tk.Frame(quick)
-        cell.grid(row=index // 2, column=column, sticky="ew", pady=(0, 6),
-                  padx=(0, 6) if column == 0 else (6, 0))
-        top = tk.Frame(cell)
-        top.pack(fill="x")
-        tk.Label(top, text=label_text, font=("Segoe UI", 8), fg="gray").pack(side="left")
-        _help_button(top, help_key).pack(side="right")
+        cell.grid(row=0, column=column, sticky="ew", padx=(0 if column == 0 else 5, 0 if column == 2 else 5))
+        caption = tk.Label(cell, text=label_text, font=("Segoe UI", 9), fg="gray", anchor=START_ANCHOR)
+        caption.pack(fill="x")
+        _tooltip(caption, lambda k=help_key: _help_text(k))
         var = tk.StringVar()
-        combo = ttk.Combobox(cell, textvariable=var, state="readonly", font=("Segoe UI", 9))
-        combo.pack(fill="x")
+        combo = ttk.Combobox(cell, textvariable=var, state="readonly", font=("Segoe UI", 10), width=8,
+                             justify=START)
+        combo.pack(fill="x", ipady=2)
         combo.bind("<<ComboboxSelected>>", lambda e, n=name: _on_quick_control_changed(n))
-        if name in ("arabic_style", "erase_mode"):
-            _new_tag(top, name, [combo], side="left", padx=(6, 0))
         _quick_vars[name] = var
         _quick_combos[name] = combo
 
     # ---- Hotkeys, one compact line ----
     _info_var = tk.StringVar(value=_current_info_text())
-    tk.Label(root, textvariable=_info_var, font=("Segoe UI", 9), fg="gray",
-             anchor="w", justify="left").pack(fill="x", padx=14, pady=(0, 6))
+    tk.Label(root, textvariable=_info_var, font=("Segoe UI", 9), fg="gray").pack(fill="x", padx=pad, pady=(9, 7))
+
+    # ---- Main buttons (packed first at the bottom, so they never get squeezed out) ----
+    actions = tk.Frame(root)
+    actions.pack(side="bottom", fill="x", padx=pad, pady=(8, 14))
+    _enable_button = tk.Button(actions, text="", command=_toggle_enabled_from_window)
+    _style_button(_enable_button, "stop" if _enabled else "start", font=("Segoe UI", 11, "bold"))
+    settings_button = tk.Button(actions, text=L("⚙  الإعدادات", "⚙  Settings"), command=_open_settings_window)
+    _style_button(settings_button, "primary", font=("Segoe UI", 11, "bold"))
+    more_button = tk.Button(actions, text="•••", width=4)
+    _style_button(more_button, "neutral", font=("Segoe UI", 10, "bold"))
+    for column, (button, weight) in enumerate(
+            [(more_button, 0), (settings_button, 1), (_enable_button, 1)] if UI_RTL else
+            [(_enable_button, 1), (settings_button, 1), (more_button, 0)]):
+        actions.columnconfigure(column, weight=weight, uniform="actions" if weight else "")
+        button.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else 5, 0 if column == 2 else 5),
+                    ipady=5)
+    more_menu = tk.Menu(root, tearoff=0)
+    more_menu.add_command(label=L("إخفاء جنب الساعة", "Hide next to the clock"), command=_hide_to_tray)
+    more_menu.add_command(label=L("ترجم آخر جملة تاني", "Translate the last text again"), command=_retry_last_job)
+    more_menu.add_command(label=L("فحص التحديثات", "Check for updates"), command=_check_for_update_manual)
+    more_menu.add_command(label=L("إعادة تشغيل البرنامج", "Restart the program"), command=_confirm_restart)
+    more_menu.add_separator()
+    more_menu.add_command(label=L("خروج", "Exit"), command=_exit_program)
+    more_button.config(command=lambda: _popup_more_menu(more_button, more_menu))
 
     # ---- Dynamic area: usage block (only when the provider reports real numbers)
     # and the Quick fix button (only while there is a problem to fix) ----
@@ -6197,12 +6356,11 @@ def _build_main_window(root):
     _usage_detail_var = tk.StringVar()
     _usage_top = tk.Frame(_usage_frame)
     _usage_top.pack(fill="x")
-    tk.Label(_usage_top, textvariable=_usage_title_var, font=("Segoe UI", 9, "bold"),
-             anchor="w").pack(side="left")
-    tk.Button(_usage_top, text="Refresh", font=("Segoe UI", 8),
-              command=lambda: _refresh_usage(force=True)).pack(side="right")
+    tk.Label(_usage_top, textvariable=_usage_title_var, font=("Segoe UI", 9, "bold")).pack(side=START)
+    tk.Button(_usage_top, text=L("تحديث", "Refresh"), font=("Segoe UI", 8),
+              command=lambda: _refresh_usage(force=True)).pack(side=END)
     tk.Label(_usage_frame, textvariable=_usage_detail_var, font=("Segoe UI", 9), fg="gray",
-             anchor="w", justify="left", wraplength=580).pack(fill="x")
+             anchor=START_ANCHOR, justify=START, wraplength=510).pack(fill="x")
     _usage_canvas = tk.Canvas(_usage_frame, height=6, highlightthickness=0, bg="#e6e6e6")
     _usage_canvas._theme_role = "bar"
     _usage_canvas.bind("<Configure>", lambda e: _draw_usage_bar())
@@ -6213,84 +6371,54 @@ def _build_main_window(root):
     _theme_skip.add(str(_quick_fix_button))   # it has its own orange / red colors
     _quick_fix_button.bind("<Button-3>", lambda e: _set_quick_fix(ACTION_NONE))  # right-click = dismiss
 
-    # ---- Main buttons + '⋯ More' ----
-    _actions_row = tk.Frame(root)
-    _actions_row.pack(fill="x", padx=14, pady=(2, 8))
-    for column in range(3):
-        _actions_row.columnconfigure(column, weight=1, uniform="actions")
-    _enable_button = tk.Button(_actions_row, text="Disable" if _enabled else "Enable",
-                               command=_toggle_enabled_from_window)
-    _style_button(_enable_button, "stop" if _enabled else "start")
-    _enable_button.grid(row=0, column=0, sticky="ew", padx=(0, 6), ipady=6)
-    _retry_button = tk.Button(_actions_row, text="↻  Retry last", command=_retry_last_job)
-    _style_button(_retry_button, "neutral")
-    _retry_button.grid(row=0, column=1, sticky="ew", padx=6, ipady=6)
-    _settings_button = tk.Button(_actions_row, text="⚙  Settings", command=_open_settings_window)
-    _style_button(_settings_button, "primary")
-    _settings_button.grid(row=0, column=2, sticky="ew", padx=6, ipady=6)
-    more_button = tk.Button(_actions_row, text="⋯", width=4)
-    _style_button(more_button, "neutral", font=("Segoe UI", 12, "bold"))
-    more_button.grid(row=0, column=3, padx=(6, 0), ipady=3)
-    # ("يلا نشتغل" is a separate program now - its own shortcut/icon - so no button here.)
-    more_menu = tk.Menu(root, tearoff=0)
-    more_menu.add_command(label="Minimize to tray", command=_hide_to_tray)
-    more_menu.add_command(label="Check for updates", command=_check_for_update_manual)
-    more_menu.add_command(label="Restart program", command=_confirm_restart)
-    more_menu.add_separator()
-    more_menu.add_command(label="Exit", command=_exit_program)
-    more_button.config(command=lambda: _popup_more_menu(more_button, more_menu))
+    # ---- The log: Translations / Favorites / Notices ----
+    notif_notebook = ttk.Notebook(root, style="Start.TNotebook")
+    notif_notebook.pack(fill="both", expand=True, padx=pad, pady=(2, 0))
 
-    # ---- Notifications: three tabs - Translations / Errors&Notices / Favorites ----
-    notif_notebook = ttk.Notebook(root)
-    notif_notebook.pack(fill="both", expand=True, padx=14, pady=(2, 14))
+    def add_tab(frame, text):
+        if UI_RTL and notif_notebook.tabs():
+            notif_notebook.insert(0, frame, text=text)
+        else:
+            notif_notebook.add(frame, text=text)
 
-    # -- Translations tab --
-    translations_tab = tk.Frame(notif_notebook)
-    notif_notebook.add(translations_tab, text="Translations")
-    tr_scrollbar = tk.Scrollbar(translations_tab)
-    tr_scrollbar.pack(side="right", fill="y")
-    _translations_log_widget = tk.Text(
-        translations_tab, height=10, wrap="word", font=("Segoe UI", 9),
-        yscrollcommand=tr_scrollbar.set, state="disabled",
-        background="#fbfbfb", relief="solid", borderwidth=1,
-    )
-    _translations_log_widget._theme_role = "log"
-    _translations_log_widget.pack(side="left", fill="both", expand=True)
-    tr_scrollbar.config(command=_translations_log_widget.yview)
-    _translations_log_widget.tag_config("OK", foreground=_LEVEL_COLORS["OK"], font=("Segoe UI", 9, "bold"))
+    def log_tab(text):
+        frame = tk.Frame(notif_notebook)
+        add_tab(frame, text)
+        bar = tk.Scrollbar(frame)
+        bar.pack(side=END, fill="y")
+        widget = tk.Text(frame, height=6, wrap="word", font=("Segoe UI", 10), yscrollcommand=bar.set,
+                         state="disabled", background="#fbfbfb", relief="flat", borderwidth=0, padx=10, pady=8,
+                         cursor="arrow")
+        widget._theme_role = "log"
+        widget.pack(side="left", fill="both", expand=True)
+        bar.config(command=widget.yview)
+        return frame, widget
 
-    # -- Errors/Notices tab --
-    errors_tab = tk.Frame(notif_notebook)
-    notif_notebook.add(errors_tab, text="Errors/Notices")
-    err_scrollbar = tk.Scrollbar(errors_tab)
-    err_scrollbar.pack(side="right", fill="y")
-    _errors_log_widget = tk.Text(
-        errors_tab, height=10, wrap="word", font=("Segoe UI", 9),
-        yscrollcommand=err_scrollbar.set, state="disabled",
-        background="#fbfbfb", relief="solid", borderwidth=1,
-    )
-    _errors_log_widget._theme_role = "log"
-    _errors_log_widget.pack(side="left", fill="both", expand=True)
-    err_scrollbar.config(command=_errors_log_widget.yview)
-    for level, color in _LEVEL_COLORS.items():
-        _errors_log_widget.tag_config(level, foreground=color, font=("Segoe UI", 9, "bold"))
+    translations_tab, _translations_log_widget = log_tab(L("الترجمات", "Translations"))
+    _translations_log_widget.tag_config("OK", foreground=_LEVEL_COLORS["OK"], font=("Segoe UI", 8))
 
-    # -- Favorites tab -- (starred translations; click a row to copy it) --
-    favorites_tab = tk.Frame(notif_notebook)
-    notif_notebook.add(favorites_tab, text="Favorites")
+    favorites_tab = tk.Frame(notif_notebook)       # starred translations; click a row to copy it
+    add_tab(favorites_tab, L("المفضلة", "Favorites"))
     fav_canvas = tk.Canvas(favorites_tab, highlightthickness=0, background="#fbfbfb")
     fav_canvas._theme_role = "log"
     fav_scrollbar = tk.Scrollbar(favorites_tab, orient="vertical", command=fav_canvas.yview)
     _favorites_list_frame = tk.Frame(fav_canvas, background="#fbfbfb")
     _favorites_list_frame._theme_role = "log"
     _favorites_list_frame.bind(
-        "<Configure>", lambda e: fav_canvas.configure(scrollregion=fav_canvas.bbox("all"))
-    )
-    fav_canvas.create_window((0, 0), window=_favorites_list_frame, anchor="nw", width=560)
+        "<Configure>", lambda e: fav_canvas.configure(scrollregion=fav_canvas.bbox("all")))
+    fav_window = fav_canvas.create_window((0, 0), window=_favorites_list_frame, anchor="nw", width=500)
+    fav_canvas.bind("<Configure>", lambda e: fav_canvas.itemconfigure(fav_window, width=e.width))
     fav_canvas.configure(yscrollcommand=fav_scrollbar.set)
+    fav_scrollbar.pack(side=END, fill="y")
     fav_canvas.pack(side="left", fill="both", expand=True)
-    fav_scrollbar.pack(side="right", fill="y")
+
+    _errors_tab, _errors_log_widget = log_tab(L("التنبيهات", "Notices"))
+    _errors_log_widget.config(font=("Segoe UI", 9))
+    _errors_log_widget.tag_config("body", justify=START)
+    for level, color in _LEVEL_COLORS.items():
+        _errors_log_widget.tag_config(level, foreground=color, font=("Segoe UI", 9, "bold"), justify=START)
     _refresh_favorites_widget()
+    notif_notebook.select(translations_tab)
 
     # The X button hides to the tray instead of killing the program,
     # so a stray click never silently stops translation.
@@ -6299,6 +6427,7 @@ def _build_main_window(root):
     _init_working_indicator()
 
     _refresh_main_window()   # fills the dropdowns, the state label and the hotkeys line
+    _render_emulator_cards([], None)
     _apply_theme()           # dark / light, as saved last time
     _poll_target_window(root)
 
@@ -6368,12 +6497,13 @@ def _notify(title: str, message: str, level: str = "info"):
     console during development). Never raises - notifications are a
     nice-to-have, never something that should crash the program.
     """
-    safe_print(f"[NOTIFY] {title}: {message}")
+    title, message = T(title), T(message)
+    safe_print(f"[NOTIFY] {_unbidi(title)}: {_unbidi(message)}")
 
     # Toast next to the clock (only exists once the tray icon is up)
     if _tray_icon is not None:
         try:
-            _tray_icon.notify(message, title)
+            _tray_icon.notify(_unbidi(message), _unbidi(title))
         except Exception:
             pass
 
@@ -6381,22 +6511,13 @@ def _notify(title: str, message: str, level: str = "info"):
     # Windows toast was suppressed (Focus assist, notifications off...)
     def _update_status():
         if _status_var is not None:
-            prefix = {"error": "PROBLEM", "warning": "NOTICE"}.get(level, "")
-            _status_var.set(f"{prefix + ': ' if prefix else ''}{title}")
+            _status_var.set(title)
     _ui_call(_update_status)
 
 
 def _tray_show_window(icon=None, item=None):
     """Left-click / double-click the tray icon, or 'Show window' in the menu."""
     _show_main_window()
-
-
-def _tray_retry(icon, item):
-    _retry_last_job()
-
-
-def _tray_restart(icon, item):
-    _ui_call(_restart_program)
 
 
 def _tray_toggle_enabled(icon, item):
@@ -6413,22 +6534,6 @@ def _tray_toggle_enabled(icon, item):
 
 def _tray_is_enabled(item):
     return _enabled
-
-
-def _tray_toggle_popup_auto_mode(icon, item):
-    _toggle_popup_auto_mode()
-
-
-def _tray_is_popup_auto_mode(item):
-    return _popup_auto_mode
-
-
-def _tray_toggle_startup(icon, item):
-    _set_startup_enabled(not _is_startup_enabled())
-
-
-def _tray_is_startup_enabled(item):
-    return _is_startup_enabled()
 
 
 def _tray_open_settings(icon, item):
@@ -6451,52 +6556,6 @@ def _tray_exit(icon, item):
     icon.stop()
     if _root is not None:
         _ui_call(_root.quit)
-
-
-def _tray_engine_action(choice):
-    def _action(icon, item):
-        _ui_call(_apply_engine_choice, choice)
-    return _action
-
-
-def _tray_engine_items():
-    return [
-        pystray.MenuItem(choice, _tray_engine_action(choice),
-                         checked=(lambda item, c=choice: _engine_current_choice() == c),
-                         radio=True)
-        for choice in _engine_choices()
-    ]
-
-
-def _tray_tone_action(tone):
-    def _action(icon, item):
-        _ui_call(_apply_tone_choice, tone)
-    return _action
-
-
-def _tray_tone_items():
-    return [
-        pystray.MenuItem(tone, _tray_tone_action(tone),
-                         checked=(lambda item, t=tone: _translation_tone == t),
-                         radio=True)
-        for tone in TONE_ORDER
-    ]
-
-
-def _tray_arabic_style_items():
-    return [
-        pystray.MenuItem(label, (lambda key: (lambda icon, item: _ui_call(_apply_arabic_style, key)))(key),
-                         checked=(lambda item, k=key: _arabic_style == k), radio=True)
-        for key, label in ARABIC_STYLES.items()
-    ]
-
-
-def _tray_toggle_theme(icon, item):
-    _ui_call(_toggle_theme)
-
-
-def _tray_is_dark(item):
-    return _theme_name == "dark"
 
 
 # =========================================================================
@@ -6533,7 +6592,7 @@ def _work_problem(where: str, exc: Exception = None, counts_as_failure=False, **
         _append_log_to_file("ERROR", where, detail, "")
     except Exception:
         pass
-    _notify(where, detail or "حصلت مشكلة")
+    _notify(where, detail or L("حصلت مشكلة", "Something went wrong"))
 
 
 WORK_STATE_FILE_PATH = os.path.join(CONFIG_DIR, "work_timer.json")
@@ -6595,8 +6654,8 @@ _work_stop_event = threading.Event()
 _work_active = False                  # hooks/worker running (the key hook checks this)
 _work_shutting_down = False
 _work_last_counted = -10.0            # monotonic time of the last counted send
-_work_last_typed = -10.0              # monotonic time of the last typed/pasted key...
-_work_last_typed_hwnd = 0             # ...and the window that was in front when it was typed
+_work_last_typed = {}                 # window -> monotonic time of the last key typed/pasted in it
+_work_window_counted = {}             # window -> monotonic time of its last counted message
 _work_dirty = False
 _work_loaded = False                  # work_timer.json was read (only the counter program does that)
 _work_last_save = 0.0
@@ -6699,7 +6758,7 @@ def _work_select_profile(p: dict):
 
 
 def _work_unique_name(name: str, ignore=None) -> str:
-    name = (name or "").strip() or "بروفايل"
+    name = (name or "").strip() or _unbidi(L("بروفايل", "Profile"))
     taken = {q["name"].lower() for q in _work_profiles if q is not ignore}
     candidate, n = name, 2
     while candidate.lower() in taken:
@@ -6776,7 +6835,7 @@ def _work_note_unbound(hwnd, ident: dict):
         _work_unbound["t"] = now
     if now - _work_unbound_toast_at > 15:
         _work_unbound_toast_at = now
-        _ui_call(_work_show_toast, "النافذة دي مش مربوطة بأي بروفايل - افتح العدّاد واربطها", "#b3261e")
+        _ui_call(_work_show_toast, L("النافذة دي مش مربوطة بأي بروفايل - افتح العدّاد واربطها", "This window is not linked to any profile - open the counter and link it"), "#b3261e")
 
 
 # ---------------------------------------------------------------- settings
@@ -6981,7 +7040,7 @@ def _work_check_finish(now: float = None, profile: dict = None) -> bool:
         st["alert_shown"] = False
         name = (profile or _work_selected_profile() or {}).get("name", "")
     _work_save(force=True)
-    _log_event("INFO", "Work timer finished", f"خلصت شغل يا عم ابسط {name}".strip(), "")
+    _log_event("INFO", "Work timer finished", L(f"خلصت شغل يا عم ابسط {name}", f"Work time is over {name}").strip(), "")
     return True
 
 
@@ -7016,8 +7075,8 @@ def _work_confirm_reset():
     """'ريسيت' button: ask first (themed box), then reset."""
     try:
         if messagebox.askyesno(
-                "ريسيت",
-                "متأكد إنك عايز تعمل ريسيت؟\nالجلسة دي هتتسجل في السجل والعداد هيرجع صفر.",
+                L("ريسيت", "Reset"),
+                L("متأكد إنك عايز تعمل ريسيت؟\nالجلسة دي هتتسجل في السجل والعداد هيرجع صفر.", "Reset this session?\nIt will be saved in the past sessions, and the count goes back to zero."),
                 parent=_work_win):
             _work_do_reset()
     except Exception as e:
@@ -7099,7 +7158,7 @@ def _work_load_state():
                 in_mini = bool(item.get("mini"))
             else:                                   # saved by 1.0.34: only the chosen profile was shown
                 in_mini = item.get("id") == data.get("selected")
-            profile = _work_new_profile(str(item.get("name") or "بروفايل"), minutes, threshold, link,
+            profile = _work_new_profile(str(item.get("name") or _unbidi(L("بروفايل", "Profile"))), minutes, threshold, link,
                                         _work_parse_state(item.get("state"), minutes),
                                         color=item.get("color"), mini=in_mini)
             if not _work_color_ok(item.get("color")):
@@ -7108,7 +7167,7 @@ def _work_load_state():
                 profile["id"] = item["id"]
             profiles.append(profile)
     if not profiles:
-        profiles = [_work_new_profile("بروفايل 1", _work_cfg["minutes"], _work_cfg["threshold"])]
+        profiles = [_work_new_profile(_unbidi(L("بروفايل 1", "Profile 1")), _work_cfg["minutes"], _work_cfg["threshold"])]
     taken = {q["color"] for q in profiles if q["color"]}
     for q in profiles:
         if not q["color"]:
@@ -7143,7 +7202,7 @@ def _work_register_send(stamp: float, pos=None, profile: dict = None) -> bool:
         _ui_call(_work_show_plus, pos, count)
     threshold = profile["threshold"]
     if threshold > 0 and count % threshold == 0:
-        _ui_call(_work_show_toast, (f"{profile['name']}: " if many else "") + f"خلصت {count} رسالة")
+        _ui_call(_work_show_toast, (f"{profile['name']}: " if many else "") + L(f"خلصت {count} رسالة", f"{count} messages sent"))
     return True
 
 
@@ -7169,20 +7228,197 @@ _WORK_NON_TYPING_KEYS = {
 def _work_note_typing():
     """A key that writes text (a letter, a digit, space, backspace, Ctrl+V...) was pressed.
     Only remembers WHEN and in WHICH window - cheap enough for the keyboard hook."""
-    global _work_last_typed, _work_last_typed_hwnd
     try:
-        _work_last_typed_hwnd = int(_w_user32.GetForegroundWindow() or 0)
+        hwnd = int(_w_user32.GetForegroundWindow() or 0)
     except Exception:
-        _work_last_typed_hwnd = 0
-    _work_last_typed = time.monotonic()
+        hwnd = 0
+    if len(_work_last_typed) > 200:
+        _work_last_typed.clear()
+    _work_last_typed[hwnd] = time.monotonic()
+
+
+# ---- 1.0.39: the text of each sent message, for the notes ("فولدر الرسايل") ----
+# The game's chat is a picture, so the text is followed from the keyboard - ONLY while an emulator window is
+# in front, in memory only - and completed with what the translator says it put there (SENT_TEXT_PATH).
+# It is written to the note only when the message is COUNTED.
+WORK_TEXT_MAX = 2000
+_work_text = {}              # hwnd -> {"chars": [(monotonic, char)], "boundary": None or monotonic}
+_work_text_lock = threading.Lock()
+_work_mods = {"ctrl": 0.0, "alt": 0.0, "shift": 0.0, "windows": 0.0}   # when it went down (0 = up)
+
+
+def _work_text_box(hwnd) -> dict:
+    return _work_text.setdefault(int(hwnd), {"chars": [], "boundary": None})
+
+
+def _work_text_add(hwnd, text: str, now: float = None):
+    now = time.monotonic() if now is None else now
+    with _work_text_lock:
+        box = _work_text_box(hwnd)
+        if box["boundary"] is not None:         # an Enter that was not counted, then new writing = new message
+            box["chars"] = [c for c in box["chars"] if c[0] > box["boundary"]]
+            box["boundary"] = None
+        box["chars"].extend((now, ch) for ch in text)
+        del box["chars"][:-WORK_TEXT_MAX]
+
+
+def _work_text_backspace(hwnd, word: bool = False):
+    with _work_text_lock:
+        box = _work_text_box(hwnd)
+        box["boundary"] = None                  # still editing the same text
+        chars = box["chars"]
+        if word:
+            while chars and chars[-1][1].isspace():
+                chars.pop()
+            while chars and not chars[-1][1].isspace():
+                chars.pop()
+        elif chars:
+            chars.pop()
+
+
+def _work_text_not_counted(hwnd, stamp: float):
+    """An Enter that was neither counted nor blocked: writing after it probably is a new message."""
+    with _work_text_lock:
+        box = _work_text_box(hwnd)
+        if any(t > stamp for t, _ch in box["chars"]):
+            box["chars"] = [c for c in box["chars"] if c[0] > stamp]
+        else:
+            box["boundary"] = stamp
+
+
+def _work_text_take(hwnd, stamp: float) -> str:
+    """The text of the message sent at 'stamp' from this window ('' if unknown); it is then forgotten."""
+    with _work_text_lock:
+        box = _work_text_box(hwnd)
+        before = [c for c in box["chars"] if c[0] <= stamp]
+        box["chars"] = [c for c in box["chars"] if c[0] > stamp]
+        box["boundary"] = None
+        since = box.get("taken", 0.0)
+        box["taken"] = stamp
+    text = "".join(ch for _t, ch in before)
+    try:
+        with open(SENT_TEXT_PATH, "r", encoding="utf-8") as f:
+            shared = json.load(f).get(str(int(hwnd)))
+    except Exception:
+        shared = None
+    if shared:
+        put_at = time.monotonic() - (time.time() - float(shared.get("t", 0)))
+        translated = str(shared.get("text") or "")
+        if since < put_at <= stamp + 0.3 and translated:          # translated after the previous message
+            source = str(shared.get("source") or "")
+            if translated in text:
+                if source and source not in translated:
+                    text = text.replace(source, "", 1)           # a selection was pasted over
+            else:                                                 # the paste itself was not seen
+                text = translated + "".join(ch for t, ch in before if t > put_at)
+    return " ".join(text.split())
+
+
+def _work_text_key(event, name: str):
+    """Follow one key event. Modifiers are tracked from the events themselves: the translator's Ctrl+V
+    is down-and-up within a moment, too fast to ask 'is Ctrl pressed now?'."""
+    now = time.monotonic()
+    for mod in _work_mods:
+        if name == mod or (name.endswith(" " + mod) and name in MODIFIER_KEYS):
+            _work_mods[mod] = now if event.event_type == "down" else 0.0
+            return
+    if event.event_type != "down":
+        return
+    for mod, since in _work_mods.items():       # a missed key-up (e.g. the lock screen) must not stick
+        if since and now - since > 3 and not keyboard.is_pressed(mod):
+            _work_mods[mod] = 0.0
+    hwnd = _work_foreground_emulator()[0]
+    if not hwnd:
+        return
+    scan_code = getattr(event, "scan_code", 0) or 0
+    ctrl, alt, shift = (bool(_work_mods[m]) for m in ("ctrl", "alt", "shift"))
+    if (ctrl and not alt and (name == "v" or scan_code == 47)) or (shift and name == "insert"):
+        _work_text_add(hwnd, _get_clipboard_text() or "")
+        return
+    if name == "backspace":
+        _work_text_backspace(hwnd, word=ctrl)
+        return
+    if ctrl or alt or _work_mods["windows"]:
+        return                                  # a shortcut, not writing
+    if name == "space":
+        _work_text_add(hwnd, " ")
+        return
+    if name in _WORK_NON_TYPING_KEYS or name == "delete" or re.fullmatch(r"f\d{1,2}", name):
+        return
+    if getattr(event, "is_keypad", False) and len(name) == 1:
+        text = name
+    else:
+        text = _resolve_typed_char(scan_code, shift) or (name if len(name) == 1 else "")
+    if text and text.isprintable():
+        _work_text_add(hwnd, text)
+
+
+# ---- the notes: Documents\YallaTeam Messages\<profile>\<date>.txt ----
+_work_notes_failed = [False]
+
+
+def _work_notes_root() -> str:
+    documents = ""
+    if _IS_WINDOWS:
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0:      # CSIDL_PERSONAL
+                documents = buf.value
+        except Exception:
+            pass
+    return os.path.join(documents or os.path.join(os.path.expanduser("~"), "Documents"), "YallaTeam Messages")
+
+
+def _work_notes_folder(profile_name: str) -> str:
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", profile_name).strip(" .") or "profile"
+    if re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)(\..*)?", safe):
+        safe = "_" + safe
+    return os.path.join(_work_notes_root(), safe)
+
+
+def _work_note_message(profile: dict, number: int, text: str, when: float):
+    """Append one sent message to today's note of this profile. Worker thread; never raises."""
+    try:
+        folder = _work_notes_folder(profile["name"])
+        os.makedirs(folder, exist_ok=True)
+        moment = time.localtime(when)
+        path = os.path.join(folder, time.strftime("%Y-%m-%d", moment) + ".txt")
+        new = not os.path.exists(path)
+        with open(path, "a", encoding="utf-8") as f:
+            if new:
+                f.write("\ufeff")               # so Notepad always shows Arabic correctly
+            f.write(f"[{time.strftime('%Y-%m-%d  %H:%M:%S', moment)}]  #{number}  "
+                    f"{text or _unbidi(L('(نص غير معروف)', '(unknown text)'))}\n")
+        _work_notes_failed[0] = False
+    except Exception as e:
+        safe_print(f"[ERROR] Could not write the message note: {e}")
+        if not _work_notes_failed[0]:           # say it once, not on every message
+            _work_notes_failed[0] = True
+            _work_problem(L("مقدرتش أكتب الرسالة في النوت", "Could not write the message to the note"), exc=e)
+
+
+def _work_open_notes_folder():
+    """'فولدر الرسايل': open the chosen profile's folder of notes."""
+    try:
+        chosen = _work_selected_profile()
+        folder = _work_notes_folder(chosen["name"]) if chosen else _work_notes_root()
+        os.makedirs(folder, exist_ok=True)
+        os.startfile(folder)  # noqa: S606 - Windows-only helper
+    except Exception as e:
+        _work_problem(L("مقدرتش أفتح فولدر الرسايل", "Could not open the messages folder"), exc=e)
 
 
 def _work_key_event(event):
     """Keyboard hook of the counter program: Enter may be a send; other keys = typing."""
     try:
+        name = (event.name or "").lower()
+        if name != "enter":
+            try:
+                _work_text_key(event, name)
+            except Exception:
+                pass                            # the note is extra: it must never break the counting
         if event.event_type != "down":
             return
-        name = (event.name or "").lower()
         if name == "enter":
             _work_note_enter()
             return
@@ -7197,11 +7433,9 @@ def _work_key_event(event):
 def _work_typed_before(stamp: float, hwnd) -> bool:
     """Was something typed/pasted in THIS window after the last counted message (and before 'stamp')?
     Clicking green buttons in quests/tasks involves no typing, so it is not counted."""
-    typed_at, typed_hwnd = _work_last_typed, _work_last_typed_hwnd
-    with _work_lock:
-        last_counted = _work_last_counted
-    return (typed_at > last_counted and typed_at <= stamp + 0.05
-            and (not typed_hwnd or not hwnd or int(typed_hwnd) == int(hwnd)))
+    key = int(hwnd or 0)                        # 1.0.39: each window on its own (S50 and S65 side by side)
+    typed_at = max(_work_last_typed.get(key, -10.0), _work_last_typed.get(0, -10.0))
+    return typed_at > _work_window_counted.get(key, -10.0) and typed_at <= stamp + 0.05
 
 
 def _work_is_green(r: int, g: int, b: int) -> bool:
@@ -7802,6 +8036,8 @@ def _work_handle_event(event):
         if rect2 is not None:
             pos, why_not = _work_detect_send(kind, rect2, x, y)
     if pos is None:
+        if kind == "enter" and not _work_send_was_blocked(stamp):
+            _work_text_not_counted(hwnd, stamp)
         _work_log(kind, f"NOT counted - {why_not}")
         return
     wait = stamp + 0.15 - time.monotonic()      # the translator's guard marks a blocked send at once
@@ -7811,10 +8047,14 @@ def _work_handle_event(event):
         _work_log(kind, "NOT counted - the translator blocked it (still Arabic)")
         return
     if profile is None:
+        _work_text_take(hwnd, stamp)            # sent, but it belongs to no profile: forget the text
         _work_log(kind, "NOT counted - this window is not linked to any profile")
         _work_note_unbound(hwnd, ident)
         return
     if _work_register_send(stamp, pos, profile):
+        _work_window_counted[int(hwnd)] = stamp
+        _work_note_message(profile, int(profile["state"].get("count") or 0), _work_text_take(hwnd, stamp),
+                           time.time() - (time.monotonic() - stamp))
         _work_log(kind, f"COUNTED ({profile['name']} #{profile['state'].get('count')})")
     else:
         _work_log(kind, "NOT counted - same message as the one just counted (double send)")
@@ -7960,17 +8200,17 @@ def _work_show_alert(profile: dict = None):
         _work_alert_win = win
         _work_alert_profile = profile
         _theme_skip.add(str(win))
-        win.title("يلا نشتغل")
+        win.title(_unbidi(COUNTER_TITLE))
         win.configure(bg="#b3261e")
         win.attributes("-topmost", True)
         win.resizable(False, False)
         many = len(_work_profiles) > 1 and profile is not None
-        tk.Label(win, text="خلصت شغل يا عم ابسط", font=("Segoe UI", 26, "bold"),
+        tk.Label(win, text=L("خلصت شغل يا عم ابسط", "Work time is over!"), font=("Segoe UI", 26, "bold"),
                  fg="white", bg="#b3261e", padx=50, pady=(34 if not many else 22)).pack()
         if many:
             tk.Label(win, text=profile["name"], font=("Segoe UI", 16, "bold"),
                      fg="white", bg="#b3261e").pack(pady=(0, 14))
-        button = tk.Button(win, text="تمام", font=("Segoe UI", 12, "bold"), relief="flat", bd=0,
+        button = tk.Button(win, text=L("تمام", "OK"), font=("Segoe UI", 12, "bold"), relief="flat", bd=0,
                            bg="white", fg="#b3261e", activebackground="#f2f2f2", cursor="hand2",
                            padx=30, pady=6, command=_work_dismiss_alert)
         button.pack(pady=(0, 26))
@@ -8137,8 +8377,8 @@ def _work_mini_menu(event=None):
             menu.add_checkbutton(label=q["name"], variable=var,
                                  command=lambda q=q, var=var: _work_set_mini(q, var.get()))
         menu.add_separator()
-        menu.add_command(label="إظهار الكل", command=lambda: _work_set_mini_all(True))
-        menu.add_command(label="إخفاء الكل (يفضل اللي مختار)", command=lambda: _work_set_mini_all(False))
+        menu.add_command(label=L("إظهار الكل", "Show all"), command=lambda: _work_set_mini_all(True))
+        menu.add_command(label=L("إخفاء الكل (يفضل اللي مختار)", "Hide all (the chosen one stays)"), command=lambda: _work_set_mini_all(False))
         if event is not None:
             x, y = event.x_root, event.y_root
         else:
@@ -8331,7 +8571,7 @@ def _work_format_hms(seconds: float) -> str:
 
 def _work_format_worked(seconds: float) -> str:
     total = int(seconds) // 60
-    return f"{total // 60}س {total % 60}د"
+    return L(f"{total // 60}س {total % 60}د", f"{total // 60}h {total % 60}m")
 
 
 def _work_refresh_history():
@@ -8341,9 +8581,9 @@ def _work_refresh_history():
             return
         listbox.delete(0, "end")
         for entry in reversed(_work_load_history(_work_selected_id)):        # newest first
-            listbox.insert("end", f"{entry.get('date', '?')} | "
+            listbox.insert("end", L(f"{entry.get('date', '?')} | "
                                   f"{_work_format_worked(entry.get('worked_seconds', 0))} | "
-                                  f"{entry.get('count', 0)} رسالة")
+                                  f"{entry.get('count', 0)} رسالة", f"{entry.get('date', '?')} | {_work_format_worked(entry.get('worked_seconds', 0))} | {entry.get('count', 0)} messages"))
     except tk.TclError:
         pass
 
@@ -8364,12 +8604,12 @@ def _work_refresh_window():
         timer_text = _work_format_hms(_work_remaining(now))
         if ui["timer"].cget("text") != timer_text:
             ui["timer"].config(text=timer_text)
-        status_text = {"stopped": "متوقف", "running": "شغال", "paused": "إيقاف مؤقت",
-                       "finished": "خلصت شغل يا عم ابسط"}[status]
+        status_text = {"stopped": L("متوقف", "Stopped"), "running": L("شغال", "Running"), "paused": L("إيقاف مؤقت", "Paused"),
+                       "finished": L("خلصت شغل يا عم ابسط", "Work time is over!")}[status]
         if ui["status"].cget("text") != status_text:
             ui["status"].config(text=status_text)
-        main_text, main_role = {"stopped": ("ابدأ", "start"), "paused": ("استكمال", "start"),
-                                "running": ("إيقاف مؤقت", "accent"), "finished": ("ابدأ", "start")}[status]
+        main_text, main_role = {"stopped": (L("ابدأ", "Start"), "start"), "paused": (L("استكمال", "Resume"), "start"),
+                                "running": (L("إيقاف مؤقت", "Pause"), "accent"), "finished": (L("ابدأ", "Start"), "start")}[status]
         main_button = ui["main_button"]
         if main_button.cget("text") != main_text:
             main_button.config(text=main_text)
@@ -8411,34 +8651,30 @@ def _work_save_settings_from_window():
         minutes = int(ui["minutes"].get().strip() or 0)
         threshold = int(ui["threshold"].get().strip())
     except ValueError:
-        say("اكتب أرقام صحيحة", False)
+        say(L("اكتب أرقام صحيحة", "Enter valid numbers"), False)
         return
     total_minutes = hours * 60 + minutes
     if total_minutes < 1 or hours < 0 or minutes < 0 or threshold < 1:
-        say("المدة لازم تكون دقيقة على الأقل والعدد 1 على الأقل", False)
+        say(L("المدة لازم تكون دقيقة على الأقل والعدد 1 على الأقل", "At least 1 minute and 1 message"), False)
         return
     chosen = _work_selected_profile()
     if chosen:
         with _work_lock:
             chosen["minutes"], chosen["threshold"] = total_minutes, threshold
-    _save_config(work_emulators=ui["emulators"].get(), work_color_check=bool(ui["color_check"].get()),
-                 work_strict_shape=bool(ui["strict_shape"].get()),
-                 work_show_plus=bool(ui["show_plus"].get()),
-                 work_need_typing=bool(ui["need_typing"].get()),
-                 work_need_input_bar=bool(ui["need_input_bar"].get()))
+    _save_config(work_show_plus=bool(ui["show_plus"].get()))
     _work_cfg_reload()
-    ui["emulators"].set(_work_cfg["emulators_text"])
     _work_apply_duration()
     _work_refresh_window()
-    say("اتحفظت ✓")
+    say(L("اتحفظت ✓", "Saved ✓"))
 
 
 # ------------------------------------------------------ profiles: window UI
 def _work_profile_link_text(q) -> str:
     link = q.get("window") if q else None
     if not link:
-        return "مش مربوط بنافذة - دوس «ربط بنافذة» وبعدين دوس على نافذة المحاكي"
-    return f"النافذة: {(link.get('title') or '?')[:34]}  ({link['exe']})"
+        return L("●  مش مربوط بنافذة", "●  Not linked to a window")
+    title = (link.get("title") or link["exe"])[:24]
+    return L(f"●  مربوط بنافذة {title}", f"●  Linked to {title}")
 
 
 def _work_refresh_profile_ui():
@@ -8462,16 +8698,21 @@ def _work_refresh_profile_ui():
         text = _work_profile_link_text(chosen)
         linked = bool(chosen and chosen["window"])
         if ui["link_label"].cget("text") != text:
-            ui["link_label"].config(text=text, fg="#1b8a3a" if linked else "#b06a00")
+            pal = _THEMES[_theme_name]
+            ui["link_label"].config(text=text, fg=pal["ok"] if linked else pal["warn"])
+            ui["link_button"].config(text=L("تغيير", "Change") if linked else L("ربط بنافذة", "Link a window"))
+            ui["link_button"]._theme_role = "neutral" if linked else "primary"
+            _paint_button(ui["link_button"])
         with _work_lock:
             pending = dict(_work_unbound)
         frame = ui["unbound_frame"]
         if pending.get("count") and chosen:
             who = (pending["ident"].get("title") or pending["ident"].get("exe") or "?")[:30]
-            message = f"فيه {pending['count']} رسالة اتبعتت من نافذة مش مربوطة: «{who}»"
+            message = L(f"فيه {pending['count']} رسالة اتبعتت من نافذة مش مربوطة: «{who}»", f"{pending['count']} message(s) sent from a window that is not linked: {who}")
+            message = _wrap(message, ("Segoe UI", 10, "bold"), 340)
             if ui["unbound_text"].cget("text") != message:
                 ui["unbound_text"].config(text=message)
-            bind_text = f"ربطها بـ «{chosen['name'][:16]}»"
+            bind_text = L(f"ربطها بـ «{chosen['name'][:16]}»", f"Link to {chosen['name'][:16]}")
             if ui["unbound_bind"].cget("text") != bind_text:
                 ui["unbound_bind"].config(text=bind_text)
             if not frame.winfo_ismapped():
@@ -8509,15 +8750,14 @@ def _work_profile_changed(event=None):
 
 
 def _work_ask_name(title: str, prompt: str, initial: str = ""):
-    from tkinter import simpledialog
-    return simpledialog.askstring(title, prompt, initialvalue=initial, parent=_work_win)
+    return messagebox.askstring(title, prompt, initialvalue=initial, parent=_work_win)
 
 
 def _work_add_profile(ident=None, count: int = 0):
     """'＋': a new profile (copies the duration / alert-every of the current one)."""
     base = _work_selected_profile()
-    default = (ident.get("title") if ident else "") or f"بروفايل {len(_work_profiles) + 1}"
-    name = _work_ask_name("بروفايل جديد", "اسم البروفايل (مثلًا: سيرفر 12):", default[:30])
+    default = (ident.get("title") if ident else "") or _unbidi(L(f"بروفايل {len(_work_profiles) + 1}", f"Profile {len(_work_profiles) + 1}"))
+    name = _work_ask_name(L("بروفايل جديد", "New profile"), L("اسم البروفايل (مثلًا: سيرفر 12):", "Profile name (e.g. Server 12):"), default[:30])
     if name is None:
         return None
     q = _work_new_profile(_work_unique_name(name),
@@ -8548,12 +8788,12 @@ def _work_pick_color():
         return
     try:
         pop = tk.Toplevel(_work_win)
-        pop.title("لون البروفايل")
+        pop.title(L("لون البروفايل", "Profile color"))
         pop.transient(_work_win)
         pop.resizable(False, False)
         x, y = _root.winfo_pointerx(), _root.winfo_pointery()
         pop.geometry(f"+{x - 60}+{y + 10}")
-        tk.Label(pop, text=f"لون «{chosen['name'][:20]}»", font=("Segoe UI", 9, "bold")).grid(
+        tk.Label(pop, text=L(f"لون «{chosen['name'][:20]}»", f"Color of {chosen['name'][:20]}"), font=("Segoe UI", 9, "bold")).grid(
             row=0, column=0, columnspan=5, pady=(8, 4), padx=10)
 
         def choose(color):
@@ -8576,10 +8816,17 @@ def _work_pick_color():
 
 def _work_rename_profile():
     chosen = _work_selected_profile()
-    name = _work_ask_name("تغيير الاسم", "الاسم الجديد:", chosen["name"])
+    name = _work_ask_name(L("تغيير الاسم", "Rename"), L("الاسم الجديد:", "New name:"), chosen["name"])
     if name is None or not name.strip():
         return
+    old_folder = _work_notes_folder(chosen["name"])
     chosen["name"] = _work_unique_name(name, ignore=chosen)
+    try:                                        # the notes follow the new name
+        new_folder = _work_notes_folder(chosen["name"])
+        if os.path.isdir(old_folder) and not os.path.exists(new_folder):
+            os.rename(old_folder, new_folder)
+    except OSError as e:
+        safe_print(f"[WARNING] Could not rename the notes folder: {e}")
     _work_save(force=True)
     _work_refresh_profile_ui()
     _work_refresh_mini()
@@ -8588,11 +8835,11 @@ def _work_rename_profile():
 def _work_delete_profile():
     chosen = _work_selected_profile()
     if len(_work_profiles) <= 1:
-        messagebox.showinfo("مسح بروفايل", "لازم يفضل بروفايل واحد على الأقل.", parent=_work_win)
+        messagebox.showinfo(L("مسح بروفايل", "Delete profile"), L("لازم يفضل بروفايل واحد على الأقل.", "At least one profile must remain."), parent=_work_win)
         return
-    if not messagebox.askyesno("مسح بروفايل",
-                               f"متأكد إنك عايز تمسح «{chosen['name']}»؟\n"
-                               "العدّاد والمؤقت بتوعه هيتمسحوا (سجل الجلسات القديم هيفضل محفوظ).",
+    if not messagebox.askyesno(L("مسح بروفايل", "Delete profile"),
+                               L(f"متأكد إنك عايز تمسح «{chosen['name']}»؟\n"
+                               "العدّاد والمؤقت بتوعه هيتمسحوا (سجل الجلسات القديم هيفضل محفوظ).", f"Delete {chosen['name']}?\nIts counter and timer will be deleted (past sessions and message notes stay)."),
                                parent=_work_win):
         return
     index = _work_profiles.index(chosen)
@@ -8651,42 +8898,6 @@ def _work_unbound_ignore():
         _work_unbound.clear()
 
 
-def _work_pick_current_window():
-    """'اختار نافذة المحاكي': after 5 s read the program in front and add it to the list."""
-    ui = _work_ui
-    note = ui.get("note")
-    win = _work_win
-
-    def step(left):
-        try:
-            if win is None or not win.winfo_exists():
-                return
-            if left > 0:
-                note.config(text=f"افتح نافذة المحاكي دلوقتي... {left}", fg="#b06a00")
-                win.after(1000, lambda: step(left - 1))
-                return
-            name = _get_foreground_process_name()
-            own = os.path.basename(sys.executable).lower()
-            if not name or name == own:
-                note.config(text="ماقدرتش أحدد النافذة - افتح المحاكي وجرب تاني", fg="#b3261e")
-                return
-            if name in WORK_NOT_EMULATOR_EXES:
-                note.config(text="ده مدير المحاكيات مش نافذة المحاكي نفسه - افتح شات اللعبة وجرب تاني", fg="#b3261e")
-                return
-            current = [p.strip() for p in re.split(r"[,;،]", ui["emulators"].get()) if p.strip()]
-            if name not in [p.lower() for p in current]:
-                current.append(name)
-            ui["emulators"].set(", ".join(current))
-            _work_save_settings_from_window()
-            note.config(text=f"اتضاف: {name}", fg="#1b8a3a")
-        except tk.TclError:
-            pass
-        except Exception as e:
-            _work_problem("Work timer: pick window", exc=e, counts_as_failure=False)
-
-    step(5)
-
-
 def _work_diagnose_start():
     """'اختبار الكشف': after 5 s, look at the emulator window and report whether the send arrow is seen."""
     ui = _work_ui
@@ -8698,10 +8909,10 @@ def _work_diagnose_start():
             if win is None or not win.winfo_exists():
                 return
             if left > 0:
-                note.config(text=f"افتح الشات وخلّي المحاكي قدّام... {left}", fg="#b06a00")
+                note.config(text=L(f"افتح الشات وخلّي المحاكي قدّام... {left}", f"Open the chat and keep the emulator in front... {left}"), fg="#b06a00")
                 win.after(1000, lambda: step(left - 1))
                 return
-            note.config(text="بفحص الشاشة...", fg="#b06a00")
+            note.config(text=L("بفحص الشاشة...", "Checking the screen..."), fg="#b06a00")
             threading.Thread(target=_work_diagnose_run, daemon=True).start()
         except tk.TclError:
             pass
@@ -8728,7 +8939,7 @@ def _work_diagnose_run():
             seen_hwnd = _w_user32.GetForegroundWindow()
             seen = _get_foreground_process_name() or "?"
             seen_title = _work_window_title(seen_hwnd)[:30]
-            say(f"البرنامج شايف: {seen} | {seen_title} - مش في القايمة. اضغط \"اختار نافذة المحاكي الحالية\"", False)
+            say(L(f"البرنامج شايف: {seen} | {seen_title}، ومش محاكي معروف. اربطه بالبروفايل بزرار «ربط بنافذة».", f"The program sees: {seen} | {seen_title}, not a known emulator. Link it to the profile first."), False)
             return
         width, height = rect.right - rect.left, rect.bottom - rect.top
         loose = _work_green_blob_in_window(rect)
@@ -8772,19 +8983,19 @@ def _work_diagnose_run():
             f.write("\n".join(lines))
 
         if arrow:
-            where = "على الشمال - نسخة عربي" if arrow[1] < rect.left + width / 2 else "على اليمين"
-            state = "الشريط مفتوح" if arrow[0] == "cap" else "ظاهر كامل"
-            say(f"لقيت سهم الإرسال ✓ ({where}، {state})", True)
+            where = L("على الشمال - نسخة عربي", "on the left - Arabic layout") if arrow[1] < rect.left + width / 2 else L("على اليمين", "on the right")
+            state = L("الشريط مفتوح", "typing bar open") if arrow[0] == "cap" else L("ظاهر كامل", "fully visible")
+            say(L(f"لقيت سهم الإرسال ✓ ({where}، {state})", f"Found the send arrow ✓ ({where}, {state})"), True)
             return
         if arrow_without_bar:
-            say("لقيت سهم بس مفيش خانة كتابة جنبه ✗ - اتحفظت صورة التشخيص", False)
+            say(L("لقيت سهم بس مفيش خانة كتابة جنبه ✗ - اتحفظت صورة التشخيص", "Found an arrow but no typing box beside it ✗ - a diagnostic picture was saved"), False)
         else:
-            say("مفيش سهم إرسال ظاهر ✗ - اتحفظت صورة التشخيص" if not loose else
-                "لون أخضر من غير شكل سهم ✗ (مش هيتعد) - اتحفظت صورة التشخيص", False)
+            say(L("مفيش سهم إرسال ظاهر ✗ - اتحفظت صورة التشخيص", "No send arrow on the screen ✗ - a diagnostic picture was saved") if not loose else
+                L("لون أخضر من غير شكل سهم ✗ (مش هيتعد) - اتحفظت صورة التشخيص", "Green color but not an arrow ✗ (not counted) - a diagnostic picture was saved"), False)
         if _IS_WINDOWS:
             os.startfile(CONFIG_DIR)       # opens the folder that holds work_debug.png / work_debug.txt
     except Exception as e:
-        say("حصل خطأ في الفحص", False)
+        say(L("حصل خطأ في الفحص", "The check failed"), False)
         safe_print(f"[WARNING] Work counter diagnose failed: {e}")
 
 
@@ -8804,8 +9015,8 @@ def _work_close_window():
             pass
         if not _work_hide_hint_shown:
             _work_hide_hint_shown = True
-            _notify(COUNTER_APP_NAME, "العدّاد لسه شغال جنب الساعة - دوس على أيقونة الساعة عشان ترجّعه. "
-                                      "عشان تقفله خالص: كليك يمين > خروج.")
+            _notify(COUNTER_TITLE, L("العدّاد لسه شغال جنب الساعة - دوس على أيقونة الساعة عشان ترجّعه. "
+                                      "عشان تقفله خالص: كليك يمين > خروج.", "The counter is still running next to the clock - click the clock icon to bring it back. To close it: right-click > Exit."))
         return
     try:
         if _work_win is not None:
@@ -8817,7 +9028,8 @@ def _work_close_window():
 
 
 def _work_open_window():
-    """Build and show the 'يلا نشتغل' window. Tk main thread only. A second call focuses the same window."""
+    """Build and show the 'يلا نشتغل' window. Tk main thread only. A second call focuses the same window.
+    1.0.39: only the profile, the time, the count and the notes; the rest is behind the settings button."""
     global _work_win
     if _work_mini_win is not None:
         _work_mini_hide(restore=False)       # the big window is coming back: drop the small box
@@ -8833,193 +9045,257 @@ def _work_open_window():
         win = tk.Toplevel(_root)
         _work_win = win
         _work_ui.clear()
-        win.title(f"{COUNTER_APP_NAME}  v{APP_VERSION}")
-        win.resizable(False, True)
-        x = (win.winfo_screenwidth() - 440) // 2
-        y = max(10, (win.winfo_screenheight() - 900) // 2)
-        win.geometry(f"440x900+{x}+{y}")
-        win.minsize(440, 740)
+        win.title(f"{COUNTER_TITLE}  v{APP_VERSION}")
+        win.resizable(False, False)          # the height follows the content (the red banner comes and goes)
+        pad = 18
+        holder = tk.Frame(win, width=404, height=1)      # keeps the width fixed
+        holder.pack()
 
-        # ---- top bar: "تصغير" = only the time + count in a small box you can move anywhere ----
+        # ---- top bar ----
         topbar = tk.Frame(win)
-        topbar.pack(fill="x", padx=12, pady=(8, 0))
-        mini_button = tk.Button(topbar, text="—  تصغير", command=_work_mini_show)
-        _style_button(mini_button, "neutral", font=("Segoe UI", 9, "bold"))
-        mini_button.pack(side="left", ipady=2)
-        mini_pick_button = tk.Button(topbar, text="⚙ الصندوق الصغير", command=_work_mini_menu)
-        _style_button(mini_pick_button, "neutral", font=("Segoe UI", 9, "bold"))
-        mini_pick_button.pack(side="left", padx=(6, 0), ipady=2)
-        _work_ui["mini_pick_button"] = mini_pick_button
-        _new_tag(topbar, "mini_pick", [mini_pick_button], side="left", padx=(4, 0))
-        if APP_MODE == "counter":
-            exit_button = tk.Button(topbar, text="خروج", command=_counter_confirm_exit)
-            _style_button(exit_button, "stop", font=("Segoe UI", 9, "bold"))
-            exit_button.pack(side="right", ipady=2)
+        topbar.pack(fill="x", padx=pad, pady=(12, 0))
+        mini_button = tk.Button(topbar, text=L("—  تصغير", "—  Small box"), command=_work_mini_show)
+        _style_button(mini_button, "neutral", font=("Segoe UI", 10, "bold"))
+        mini_button.pack(side=END, ipady=4, ipadx=4)
+        settings_button = tk.Button(topbar, text=L("⚙  إعدادات", "⚙  Settings"), command=_work_open_settings)
+        _style_button(settings_button, "neutral", font=("Segoe UI", 10, "bold"))
+        settings_button.pack(side=START, ipady=4, ipadx=4)
 
         # ---- profiles (1.0.34): one per account / server, each linked to its own emulator window ----
         profile_bar = tk.Frame(win)
-        profile_bar.pack(fill="x", padx=18, pady=(8, 0))
+        profile_bar.pack(fill="x", padx=pad, pady=(12, 0))
         _work_ui["profile_bar"] = profile_bar
         profile_row = tk.Frame(profile_bar)
         profile_row.pack(fill="x")
-        small_buttons = []
-        for text, command in (("🗑", _work_delete_profile), ("✎", _work_rename_profile),
-                              ("＋", _work_add_profile)):
-            small = tk.Button(profile_row, text=text, width=3, command=command)
+        for text, command, tip in (
+                ("🗑", _work_delete_profile, L("مسح البروفايل", "Delete the profile")),
+                ("✎", _work_rename_profile, L("تغيير الاسم", "Rename")),
+                ("＋", _work_add_profile, L("بروفايل جديد", "New profile"))):
+            small = tk.Button(profile_row, text=text, width=2, command=command)
             _style_button(small, "neutral", font=("Segoe UI", 11, "bold"))
-            small.pack(side="left", padx=(0, 4), ipady=1)
-            small_buttons.append(small)
+            small.pack(side=END, padx=(0, 5) if UI_RTL else (5, 0), ipady=2)
+            _tooltip(small, tip)
         color_chip = tk.Button(profile_row, text="", width=2, relief="flat", bd=0, cursor="hand2",
                                command=_work_pick_color)
         _theme_skip.add(str(color_chip))
-        color_chip.pack(side="right", padx=(6, 0), fill="y")
+        color_chip.pack(side=START, padx=(6, 0) if UI_RTL else (0, 6), fill="y")
+        _tooltip(color_chip, L("لون البروفايل", "Profile color"))
         _work_ui["color_chip"] = color_chip
-        _new_tag(profile_row, "profile_color", [color_chip], side="right", padx=(6, 0))
-        profile_combo = ttk.Combobox(profile_row, state="readonly", justify="right",
-                                     font=("Segoe UI", 11, "bold"))
-        profile_combo.pack(side="right", fill="x", expand=True)
+        profile_combo = ttk.Combobox(profile_row, state="readonly", justify=START, width=8,
+                                     font=("Segoe UI", 12, "bold"))
+        profile_combo.pack(side=START, fill="both", expand=True)
         profile_combo.bind("<<ComboboxSelected>>", _work_profile_changed)
         _work_ui["profile_combo"] = profile_combo
-        _new_tag(profile_row, "profiles", [profile_combo] + small_buttons, side="left", padx=(2, 4))
         color_strip = tk.Frame(profile_bar, height=4)
         _theme_skip.add(str(color_strip))
-        color_strip.pack(fill="x", pady=(5, 0))
+        color_strip.pack(fill="x", pady=(7, 0))
         _work_ui["color_strip"] = color_strip
         link_row = tk.Frame(profile_bar)
-        link_row.pack(fill="x", pady=(4, 0))
-        link_button = tk.Button(link_row, text="ربط بنافذة", command=_work_link_selected_with_mouse)
+        link_row.pack(fill="x", pady=(7, 0))
+        link_button = tk.Button(link_row, text="", command=_work_link_selected_with_mouse)
         _style_button(link_button, "primary", font=("Segoe UI", 9, "bold"))
-        link_button.pack(side="left", ipady=1, ipadx=4)
-        _new_tag(link_row, "link_window", [link_button], side="left", padx=(6, 0))
-        _work_ui["link_label"] = tk.Label(link_row, text="", font=("Segoe UI", 9), anchor="e",
-                                          justify="right", wraplength=290)
-        _work_ui["link_label"].pack(side="right", fill="x", expand=True)
+        link_button.pack(side=END, ipady=1, ipadx=2)
+        _work_ui["link_button"] = link_button
+        _work_ui["link_label"] = tk.Label(link_row, text="", font=("Segoe UI", 9, "bold"), anchor=START_ANCHOR,
+                                          justify=START)
+        _work_ui["link_label"].pack(side=START, fill="x", expand=True)
 
         # banner shown only while a send came from a window that no profile owns
         unbound_frame = tk.Frame(win, bg="#b3261e")
         _theme_skip.add(str(unbound_frame))
         _work_ui["unbound_frame"] = unbound_frame
         _work_ui["unbound_text"] = tk.Label(unbound_frame, text="", font=("Segoe UI", 10, "bold"),
-                                            fg="white", bg="#b3261e", wraplength=390, justify="right")
+                                            fg="white", bg="#b3261e", justify=START)
         _work_ui["unbound_text"].pack(fill="x", padx=8, pady=(6, 4))
         unbound_buttons = tk.Frame(unbound_frame, bg="#b3261e")
         unbound_buttons.pack(fill="x", padx=8, pady=(0, 6))
-        for key, text, command in (("unbound_bind", "ربطها بالبروفايل ده", _work_unbound_link_selected),
-                                   ("unbound_new", "بروفايل جديد", _work_unbound_new_profile),
-                                   ("unbound_ignore", "تجاهل", _work_unbound_ignore)):
+        for key, text, command in (
+                ("unbound_bind", "", _work_unbound_link_selected),
+                ("unbound_new", L("بروفايل جديد", "New profile"), _work_unbound_new_profile),
+                ("unbound_ignore", L("تجاهل", "Ignore"), _work_unbound_ignore)):
             button = tk.Button(unbound_buttons, text=text, command=command, font=("Segoe UI", 9, "bold"),
                                relief="flat", bd=0, bg="white", fg="#b3261e", activebackground="#f2f2f2",
                                cursor="hand2", padx=8, pady=3)
-            button.pack(side="right", padx=3)
+            button.pack(side=START, padx=3)
             _work_ui[key] = button
 
         # ---- timer ----
         _work_ui["timer"] = tk.Label(win, text="00:00:00", font=("Consolas", 46, "bold"))
-        _work_ui["timer"].pack(pady=(4, 0))
+        _work_ui["timer"].pack(pady=(8, 0))
         _work_ui["status"] = tk.Label(win, text="", font=("Segoe UI", 12, "bold"), fg="gray")
         _work_ui["status"].pack(pady=(0, 10))
-
         buttons = tk.Frame(win)
-        buttons.pack(fill="x", padx=18)
+        buttons.pack(fill="x", padx=pad)
         buttons.columnconfigure(0, weight=1, uniform="w")
         buttons.columnconfigure(1, weight=1, uniform="w")
-        main_button = tk.Button(buttons, text="ابدأ", command=_work_on_main_button)
+        main_button = tk.Button(buttons, text="", command=_work_on_main_button)
         _style_button(main_button, "start", font=("Segoe UI", 12, "bold"))
-        main_button.grid(row=0, column=0, sticky="ew", padx=(0, 6), ipady=7)
-        reset_button = tk.Button(buttons, text="ريسيت", command=_work_confirm_reset)
+        main_button.grid(row=0, column=1 if UI_RTL else 0, sticky="ew",
+                         padx=(6, 0) if UI_RTL else (0, 6), ipady=7)
+        reset_button = tk.Button(buttons, text=L("ريسيت", "Reset"), command=_work_confirm_reset)
         _style_button(reset_button, "stop", font=("Segoe UI", 12, "bold"))
-        reset_button.grid(row=0, column=1, sticky="ew", padx=(6, 0), ipady=7)
+        reset_button.grid(row=0, column=0 if UI_RTL else 1, sticky="ew",
+                          padx=(0, 6) if UI_RTL else (6, 0), ipady=7)
         _work_ui["main_button"] = main_button
 
         # ---- message counter ----
-        tk.Frame(win, height=1).pack(fill="x", padx=18, pady=(16, 8))
-        tk.Label(win, text="الرسائل اللي اتبعتت", font=("Segoe UI", 11, "bold")).pack()
+        tk.Frame(win, height=1).pack(fill="x", padx=pad, pady=(16, 10))
+        tk.Label(win, text=L("الرسائل اللي اتبعتت", "Messages sent"), font=("Segoe UI", 11, "bold")).pack()
         counter_row = tk.Frame(win)
         counter_row.pack(pady=4)
         minus = tk.Button(counter_row, text="−", width=3, command=lambda: _work_adjust_count(-1))
         _style_button(minus, "neutral", font=("Segoe UI", 16, "bold"))
         minus.pack(side="left", padx=12)
-        _work_ui["count"] = tk.Label(counter_row, text="0", font=("Segoe UI", 34, "bold"), width=6)
+        _work_ui["count"] = tk.Label(counter_row, text="0", font=("Segoe UI", 34, "bold"), width=5)
         _work_ui["count"].pack(side="left")
         plus = tk.Button(counter_row, text="+", width=3, command=lambda: _work_adjust_count(1))
         _style_button(plus, "neutral", font=("Segoe UI", 16, "bold"))
         plus.pack(side="left", padx=12)
-
-        # ---- settings ----
-        tk.Frame(win, height=1).pack(fill="x", padx=18, pady=(10, 8))
-        settings = tk.Frame(win)
-        settings.pack(fill="x", padx=18)
-        row1 = tk.Frame(settings)
-        row1.pack(fill="x", pady=2)
-        tk.Label(row1, text="مدة الشغل:", font=("Segoe UI", 10)).pack(side="right")
-        _work_ui["minutes"] = tk.StringVar(value=str(_work_cfg["minutes"] % 60))
-        _work_ui["hours"] = tk.StringVar(value=str(_work_cfg["minutes"] // 60))
-        tk.Spinbox(row1, from_=0, to=99, width=4, textvariable=_work_ui["hours"]).pack(side="right", padx=(6, 2))
-        tk.Label(row1, text="ساعة", font=("Segoe UI", 10)).pack(side="right")
-        tk.Spinbox(row1, from_=0, to=59, width=4, textvariable=_work_ui["minutes"]).pack(side="right", padx=(10, 2))
-        tk.Label(row1, text="دقيقة", font=("Segoe UI", 10)).pack(side="right")
-        row2 = tk.Frame(settings)
-        row2.pack(fill="x", pady=2)
-        tk.Label(row2, text="نبّهني كل:", font=("Segoe UI", 10)).pack(side="right")
-        _work_ui["threshold"] = tk.StringVar(value=str(_work_cfg["threshold"]))
-        tk.Spinbox(row2, from_=1, to=100000, width=6, textvariable=_work_ui["threshold"]).pack(side="right", padx=(6, 2))
-        tk.Label(row2, text="رسالة", font=("Segoe UI", 10)).pack(side="right")
-        tk.Label(settings, text="برامج المحاكي (مفصولة بفاصلة):", font=("Segoe UI", 10),
-                 anchor="e").pack(fill="x", pady=(6, 0))
-        _work_ui["emulators"] = tk.StringVar(value=_work_cfg["emulators_text"])
-        tk.Entry(settings, textvariable=_work_ui["emulators"], font=("Segoe UI", 10)).pack(fill="x", pady=2)
-        pick = tk.Button(settings, text="اختار نافذة المحاكي الحالية", command=_work_pick_current_window)
-        _style_button(pick, "neutral", font=("Segoe UI", 9, "bold"))
-        pick.pack(fill="x", pady=2, ipady=3)
-        _work_ui["color_check"] = tk.BooleanVar(value=_work_cfg["color_check"])
-        tk.Checkbutton(settings, text="تحقق من لون السهم الأخضر", variable=_work_ui["color_check"],
-                       font=("Segoe UI", 10), anchor="e").pack(fill="x")
-        _work_ui["strict_shape"] = tk.BooleanVar(value=_work_cfg["strict_shape"])
-        tk.Checkbutton(settings, text="تدقيق شكل السهم (يمنع العدّ لما الشات مقفول)",
-                       variable=_work_ui["strict_shape"], font=("Segoe UI", 10), anchor="e").pack(fill="x")
-        _work_ui["need_typing"] = tk.BooleanVar(value=_work_cfg["need_typing"])
-        tk.Checkbutton(settings, text="متعدّش غير لو كتبت حاجة (يمنع عدّ زراير المهام الخضرا)",
-                       variable=_work_ui["need_typing"], font=("Segoe UI", 10), anchor="e").pack(fill="x")
-        _work_ui["need_input_bar"] = tk.BooleanVar(value=_work_cfg["need_input_bar"])
-        tk.Checkbutton(settings, text="لازم خانة الكتابة تكون جنب السهم",
-                       variable=_work_ui["need_input_bar"], font=("Segoe UI", 10), anchor="e").pack(fill="x")
-        _work_ui["show_plus"] = tk.BooleanVar(value=_work_cfg["show_plus"])
-        tk.Checkbutton(settings, text="إظهار الرقم (+100، +101...) عند كل رسالة بتتعد",
-                       variable=_work_ui["show_plus"], font=("Segoe UI", 10), anchor="e").pack(fill="x")
-        diagnose = tk.Button(settings, text="اختبار الكشف (افتح الشات الأول)", command=_work_diagnose_start)
-        _style_button(diagnose, "neutral", font=("Segoe UI", 9, "bold"))
-        diagnose.pack(fill="x", pady=2, ipady=3)
-        save = tk.Button(settings, text="حفظ الإعدادات", command=_work_save_settings_from_window)
-        _style_button(save, "primary", font=("Segoe UI", 10, "bold"))
-        save.pack(fill="x", pady=(4, 2), ipady=4)
-        _work_ui["note"] = tk.Label(settings, text="", font=("Segoe UI", 9), anchor="e")
-        _work_ui["note"].pack(fill="x")
-
-        # ---- history ----
-        tk.Frame(win, height=1).pack(fill="x", padx=18, pady=(6, 6))
-        tk.Label(win, text="سجل الجلسات", font=("Segoe UI", 11, "bold")).pack()
-        history_frame = tk.Frame(win)
-        history_frame.pack(fill="both", expand=True, padx=18, pady=(2, 14))
-        scrollbar = tk.Scrollbar(history_frame)
-        scrollbar.pack(side="right", fill="y")
-        listbox = tk.Listbox(history_frame, height=6, font=("Segoe UI", 10), activestyle="none",
-                             yscrollcommand=scrollbar.set, exportselection=False)
-        listbox.pack(side="left", fill="both", expand=True)
-        scrollbar.config(command=listbox.yview)
-        _work_ui["history"] = listbox
+        notes_row = tk.Frame(win)
+        notes_row.pack(fill="x", padx=pad, pady=(8, 18))
+        notes_button = tk.Button(notes_row, text=L("📁  فولدر الرسايل", "📁  Messages folder"),
+                                 command=_work_open_notes_folder)
+        _style_button(notes_button, "primary", font=("Segoe UI", 11, "bold"))
+        _new_tag(notes_row, "message_notes", [notes_button], side=END, padx=5)
+        notes_button.pack(side=START, fill="x", expand=True, ipady=6)
+        _tooltip(notes_button, L("كل رسالة بتتعد بتتكتب هنا بالتاريخ والوقت: فولدر لكل بروفايل وملف لكل يوم.",
+                                 "Every counted message is written here with its date and time: a folder per "
+                                 "profile, a file per day."))
 
         win.protocol("WM_DELETE_WINDOW", _work_close_window)
         _theme_apply_to(win)
         _set_dark_titlebar(win, _theme_name == "dark")
-        _work_refresh_history()
         _work_refresh_window()
+        win.update_idletasks()
+        x = (win.winfo_screenwidth() - win.winfo_reqwidth()) // 2
+        y = max(10, (win.winfo_screenheight() - win.winfo_reqheight()) // 2 - 20)
+        win.geometry(f"+{x}+{y}")
         win.lift()
         win.focus_force()
     except Exception as e:
         _work_problem("Work timer window", exc=e, counts_as_failure=False)
 
 
+_work_settings_win = None
+
+
+def _work_open_settings():
+    """The counter's settings: work time, alert, the small box, detection test, past sessions."""
+    global _work_settings_win
+    try:
+        if _work_settings_win is not None and _work_settings_win.winfo_exists():
+            _work_settings_win.lift()
+            _work_settings_win.focus_force()
+            return
+    except tk.TclError:
+        pass
+    try:
+        win = tk.Toplevel(_work_win)
+        _work_settings_win = win
+        win.title(L("إعدادات العدّاد", "Counter settings"))
+        win.resizable(False, False)
+        win.transient(_work_win)
+        ui = _work_ui
+        body = tk.Frame(win)
+        body.pack(fill="both", expand=True, pady=(6, 0))
+
+        def spin(row, var, low, high, width=4):
+            box = tk.Spinbox(row, from_=low, to=high, width=width, textvariable=var, font=("Segoe UI", 10),
+                             justify="center")
+            return box
+
+        ui["hours"] = tk.StringVar(value=str(_work_cfg["minutes"] // 60))
+        ui["minutes"] = tk.StringVar(value=str(_work_cfg["minutes"] % 60))
+        row = _setting_line(body, L("مدة الشغل", "Work time"))
+        parts = [spin(row, ui["hours"], 0, 99), tk.Label(row, text=L("ساعة", "h"), font=("Segoe UI", 10)),
+                 spin(row, ui["minutes"], 0, 59), tk.Label(row, text=L("دقيقة", "min"), font=("Segoe UI", 10))]
+        for part in reversed(parts):
+            part.pack(side=END, padx=3)
+        ui["threshold"] = tk.StringVar(value=str(_work_cfg["threshold"]))
+        row = _setting_line(body, L("نبّهني كل", "Alert me every"))
+        tk.Label(row, text=L("رسالة", "messages"), font=("Segoe UI", 10)).pack(side=END, padx=3)
+        spin(row, ui["threshold"], 1, 100000, 6).pack(side=END, padx=3)
+        ui["show_plus"] = tk.BooleanVar(value=_work_cfg["show_plus"])
+        row = _setting_line(body, L("إظهار الرقم عند كل رسالة", "Show the number at each message"))
+        _Switch(row, ui["show_plus"]).pack(side=END)
+        row = _setting_line(body, L("البروفايلات في الصندوق الصغير", "Profiles in the small box"))
+        pick = tk.Button(row, text=L("اختار", "Choose"), command=_work_mini_menu)
+        _style_button(pick, "neutral", font=("Segoe UI", 9, "bold"))
+        pick.pack(side=END, ipady=1, ipadx=6)
+        row = _setting_line(body, L("اختبار الكشف", "Detection test"))
+        _tooltip(row, L("لو العدّ غلط: افتح الشات، ودوس الزرار، وبص على النتيجة تحت.",
+                        "If the counting is wrong: open the chat, press the button and read the result below."))
+        diagnose = tk.Button(row, text=L("اختبر", "Test"), command=_work_diagnose_start)
+        _style_button(diagnose, "neutral", font=("Segoe UI", 9, "bold"))
+        diagnose.pack(side=END, ipady=1, ipadx=6)
+
+        ui["note"] = tk.Label(body, text="", font=("Segoe UI", 9, "bold"), justify=START)
+        ui["note"].pack(fill="x", padx=16)
+        save = tk.Button(body, text=L("حفظ", "Save"), command=_work_save_settings_from_window)
+        _style_button(save, "primary", font=("Segoe UI", 11, "bold"))
+        save.pack(fill="x", padx=16, pady=(4, 10), ipady=4)
+
+        tk.Label(body, text=L("سجل الجلسات", "Past sessions"), font=("Segoe UI", 10, "bold"),
+                 anchor=START_ANCHOR).pack(fill="x", padx=16)
+        history_frame = tk.Frame(body)
+        history_frame.pack(fill="both", expand=True, padx=16, pady=(2, 10))
+        scrollbar = tk.Scrollbar(history_frame)
+        scrollbar.pack(side=END, fill="y")
+        listbox = tk.Listbox(history_frame, height=6, width=44, font=("Segoe UI", 10), activestyle="none",
+                             yscrollcommand=scrollbar.set, exportselection=False, justify=START)
+        listbox.pack(side="left", fill="both", expand=True)
+        scrollbar.config(command=listbox.yview)
+        ui["history"] = listbox
+        if APP_MODE == "counter":
+            exit_button = tk.Button(body, text=L("قفل العدّاد خالص", "Quit the counter"),
+                                    command=_counter_confirm_exit)
+            _style_button(exit_button, "stop", font=("Segoe UI", 10, "bold"))
+            exit_button.pack(fill="x", padx=16, pady=(0, 14), ipady=3)
+
+        def close():
+            for key in ("note", "history", "show_plus"):
+                ui.pop(key, None)
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda e: close())
+        _theme_apply_to(win)
+        _set_dark_titlebar(win, _theme_name == "dark")
+        _work_refresh_history()
+        win.update_idletasks()
+        x = _work_win.winfo_rootx() + (_work_win.winfo_width() - win.winfo_reqwidth()) // 2
+        win.geometry(f"+{max(0, x)}+{max(10, _work_win.winfo_rooty() + 30)}")
+        win.lift()
+        win.focus_force()
+    except Exception as e:
+        _work_problem("Counter settings", exc=e, counts_as_failure=False)
+
+
 # -------------------------------------------------------------------- tick
+_counter_config_seen = [None]
+
+
+def _counter_follow_settings():
+    """The language and dark/light mode are chosen in the translator: follow them without being asked."""
+    global _theme_name
+    try:
+        stamp = os.path.getmtime(CONFIG_FILE_PATH)
+    except OSError:
+        return
+    if stamp == _counter_config_seen[0]:
+        return
+    first, _counter_config_seen[0] = _counter_config_seen[0] is None, stamp
+    if first:
+        return
+    config = _load_config()
+    if config.get("ui_language") in UI_LANGUAGES and config["ui_language"] != _ui_lang:
+        _restart_program()                      # saves the time and the counts first
+        return
+    if config.get("theme") in _THEMES and config["theme"] != _theme_name:
+        _theme_name = config["theme"]
+        _apply_theme()
+
+
 def _work_tick():
     """Every 250 ms on the Tk main thread: finish detection, alert, delayed save, window refresh."""
     try:
@@ -9034,6 +9310,8 @@ def _work_tick():
             _work_save(force=True)
         _work_refresh_window()
         _work_refresh_mini()
+        if APP_MODE == "counter":
+            _counter_follow_settings()
     except Exception as e:
         safe_print(f"[WARNING] Work timer tick failed: {e}")
     finally:
@@ -9052,10 +9330,6 @@ def _work_start_feature():
         _root.after(WORK_TICK_MS, _work_tick)
     except Exception as e:
         _work_problem("Work timer start", exc=e, counts_as_failure=False)
-
-
-def _tray_open_work(icon, item):
-    _ui_call(_work_open_window)
 
 
 
@@ -9180,7 +9454,7 @@ def _ocr_start_capture():
     canvas = tk.Canvas(win, bg="black", highlightthickness=0, cursor="crosshair")
     canvas.pack(fill="both", expand=True)
     canvas.create_text(vw // 2, 40, fill="white", font=("Segoe UI", 16, "bold"),
-                       text="حدد الكلام بالماوس عشان يتنسخ   ·   Esc = إلغاء")
+                       text=L("حدد الكلام بالماوس عشان يتنسخ   ·   Esc = إلغاء", "Drag a box around the text to copy it   ·   Esc = cancel"))
     state = {"x0": 0, "y0": 0, "rect": None}
 
     def close():
@@ -9239,7 +9513,7 @@ def _ocr_capture_and_copy(x: int, y: int, w: int, h: int):
     try:
         data = _work_grab(x, y, w, h)
         if not data:
-            _notify("نسخ الكلام", "مقدرتش أصوّر الحتة دي من الشاشة.")
+            _notify(L("نسخ الكلام", "Copy text"), L("مقدرتش أصوّر الحتة دي من الشاشة.", "Could not capture that part of the screen."))
             return
         picture = Image.frombuffer("RGBA", (w, h), data, "raw", "BGRA", 0, 1).convert("RGB")
         # Small game text reads much better when enlarged first.
@@ -9255,25 +9529,25 @@ def _ocr_capture_and_copy(x: int, y: int, w: int, h: int):
         text = _ocr_pick_text(result["results"])
         has_arabic_reader = any(str(l).lower().startswith("ar") for l in result["langs"])
         if not result["langs"]:
-            _notify("نسخ الكلام", "قارئ النصوص بتاع ويندوز مش متاح على الجهاز ده.")
+            _notify(L("نسخ الكلام", "Copy text"), L("قارئ النصوص بتاع ويندوز مش متاح على الجهاز ده.", "Windows' text reader is not available on this computer."))
             return
         if not text:
             hint = "" if has_arabic_reader else (
-                " لو الكلام عربي: لازم تسطّب قارئ العربي من Settings > Time & language > "
-                "Language > العربي > Optional features > Optical character recognition.")
-            _notify("نسخ الكلام", "ملقتش كلام في الحتة دي." + hint)
+                L(" لو الكلام عربي: لازم تسطّب قارئ العربي من Settings > Time & language > "
+                "Language > العربي > Optional features > Optical character recognition.", " For Arabic text, install the Arabic reader: Settings > Time & language > Language > Arabic > Optional features > Optical character recognition."))
+            _notify(L("نسخ الكلام", "Copy text"), L("ملقتش كلام في الحتة دي.", "No text found there.") + hint)
             return
         if not _set_clipboard_text(text):
-            _notify("نسخ الكلام", "قريت الكلام بس مقدرتش أحطه في الـ Clipboard - جرّب تاني.")
+            _notify(L("نسخ الكلام", "Copy text"), L("قريت الكلام بس مقدرتش أحطه في الـ Clipboard - جرّب تاني.", "The text was read but could not be put on the clipboard - try again."))
             return
         preview = " ".join(text.split())
         preview = preview[:60] + ("…" if len(preview) > 60 else "")
         _play_soft_sound()
-        _notify("اتنسخ ✓ (Ctrl+V للصق)", preview)
+        _notify(L("اتنسخ ✓ (Ctrl+V للصق)", "Copied ✓ (Ctrl+V to paste)"), preview)
         _ui_call(_log_event, "OK", "Text copied from the screen", preview)
     except Exception as e:
         safe_print(f"[ERROR] Copy text from screen failed: {e}")
-        _notify("نسخ الكلام", "حصلت مشكلة في قراءة الكلام من الشاشة.")
+        _notify(L("نسخ الكلام", "Copy text"), L("حصلت مشكلة في قراءة الكلام من الشاشة.", "Something went wrong while reading the text."))
         _ui_call(_log_event, "ERROR", "Copy text from screen failed", f"{type(e).__name__}: {e}")
     finally:
         _ocr_busy = False
@@ -9292,8 +9566,7 @@ def _register_ocr_hotkey(key_combo: str) -> bool:
     parts = {p.strip() for p in key_combo.split("+")}
     if parts.issubset({"ctrl", "alt", "shift", "windows"}):
         return False
-    if parts in (_trigger_components, _popup_trigger_components, _select_trigger_components,
-                 _tone_trigger_components):
+    if parts in (_trigger_components, _popup_trigger_components, _select_trigger_components):
         return False
     try:
         new_handle = keyboard.add_hotkey(key_combo, _on_ocr_trigger_pressed)
@@ -9387,138 +9660,6 @@ def _ensure_counter_shortcut():
 
 
 # =========================================================================
-# "WHAT'S NEW" (1.0.22): shown ONCE, the first time the program opens after
-# an update. Re-opened any time from Settings > Advanced > "What's new".
-# Keep the newest version first. Plain Egyptian Arabic for the players.
-# =========================================================================
-WHATS_NEW = [
-    ("1.0.38", [
-        "🇪🇬 «العربي»: لما تترجم لعربي اختار عامية مصرية أو عربي فصحى (مع Gemini و Claude والمحرك المخصص).",
-        "⚡ «المسح واللصق»: الترجمة بتتلصق مرة واحدة بدل الكتابة حرف حرف. في البرامج العادية العربي بيتمسح كلمة كلمة (أو مرة واحدة)، وفي المحاكي حرف حرف.",
-        "⚡ المسح بيحصل وانت مستني الترجمة، ولو الترجمة فشلت العربي بيرجع مكانه.",
-        "⚡ الاتصال بـ Gemini و Claude بيفضل مفتوح، وبيتجهز أول ما تبدأ تكتب.",
-        "🖥️ الشاشة الرئيسية بتعرض كل محاكي مفتوح: اللوجو بتاعه واسم النسخة (زي S65) و«● متصل»، والإطار الأخضر على آخر واحد اشتغلت عليه.",
-        "🗑️ المحرك الاحتياطي اتشال.",
-    ]),
-    ("1.0.37", [
-        "🛠️ ترجمة Gemini اتصلحت: كانت بتقف بسبب فولدر فاضي جوه البرنامج بيلخبط مكتبة مساعدة.",
-    ]),
-    ("1.0.36", [
-        "🛠️ إصلاح ترجمة Gemini: كانت بتطلع «مكتبة ناقصة» عند الكل. المكتبة بقت متضمنة كاملة في البرنامج.",
-        "🔎 لو أي محرك ترجمة مش قادر يشتغل، رسالة الخطأ بقت بتقول السبب الحقيقي بدل «pip install».",
-    ]),
-    ("1.0.35", [
-        "🎨 كل بروفايل ليه لون: دوس على المربع الملون جنب اسم البروفايل واختار لون. اللون بيظهر في الصندوق الصغير كمان.",
-        "⚙ زرار «الصندوق الصغير» (جنب تصغير) فيه قايمة البروفايلات: علّم على اللي عايز يظهر في الصندوق. كل بروفايل ليه صف فيه الاسم والوقت والعدد، ودوسة على الصف تختاره. (كليك يمين على الصندوق بيفتح نفس القايمة.)",
-        "🔴 نافذة «إيه الجديد» مبقتش بتفتح لوحدها بعد التحديث. بدالها علامة حمرا صغيرة «جديد» جنب الحاجات الجديدة، وبتختفي أول ما تدوس عليها.",
-    ]),
-    ("1.0.34", [
-        "👥 عدّاد «يلا نشتغل» بقى فيه بروفايلات: لكل سيرفر أو حساب بروفايل بإسمه وعدده ومؤقته وإعداداته.",
-        "🔗 كل بروفايل بتربطه بنافذة المحاكي بتاعته: دوس «ربط بنافذة» وبعدين دوس بالماوس على النافذة. الرسالة بتتعد للبروفايل اللي نافذتها مربوطة بيه.",
-        "⚠️ لو بعتّ رسالة من نافذة مش مربوطة بأي بروفايل بيظهرلك تنبيه، وتقدر تربطها ببروفايل أو تعمل بروفايل جديد ليها.",
-        "🆕 العدّاد بدأ من الصفر (السجل القديم لسه محفوظ على جهازك بس مش بيظهر).",
-    ]),
-    ("1.0.33", [
-        "➕ زرار «اختار نافذة المحاكي» بقى ظاهر في النافذة الرئيسية. دوس عليه وبعدين دوس بالماوس على نافذة المحاكي.",
-    ]),
-    ("1.0.32", [
-        "🏷️ لما بتعمل منشن (@اسم) في الشات، الترجمة مبقتش بتمسح المنشن. بتترجم الكلام اللي كتبته بس.",
-    ]),
-    ("1.0.31", [
-        "🔎 البرنامج بقى يتعرف على المحاكي لوحده (حتى BlueStacks الجديد)، ولو مش شايفه: Settings ← Game ← محاكياتي ← دوس على الزرار وبعدين دوس على نافذة المحاكي.",
-        "🛡 زرار «منع إرسال العربي» بقى ظاهر في النافذة الرئيسية وفي قايمة التراي، ومكتوب جنبه شغّال ولا مقفول.",
-        "👁️ في النافذة الرئيسية سطر بيقولك آخر نافذة اشتغلت فيها اتعرفت كمحاكي ولا لأ.",
-    ]),
-    ("1.0.30", [
-        "🧹 في المحاكيات (MEmu وBlueStacks...) بقى بيمسح الجملة العربي كلها قبل ما يكتب الترجمة، من غير ما يسيب أي حرف.",
-    ]),
-    ("1.0.29", [
-        "🔊 اتصلّحت مشكلة الصوت اللي كان بيوطى 2% مع كل ترجمة (Alt+1 و Alt+3) لما الكيبورد يكون عربي.",
-    ]),
-    ("1.0.28", [
-        "🌍 ترجمة رسايل الناس لعربي (Alt+2 و Alt+3) بقت شغالة مع أي لغة: إسباني، تركي، روسي... "
-        "البرنامج بيعرف اللغة لوحده.",
-        "🗣️ الترجمة العربي بقت بالعامية المصرية البسيطة وبتوصّل المعنى، والاختصارات زي ngl و omw بتتشرح بمعناها.",
-        "🎭 أسلوب الترجمة (street و gamer...) بقى بيأثر على كلامك انت بس، مش على الترجمة اللي بتقراها.",
-        "🔒 ملف السجل log.txt مبقاش بيحفظ نص الترجمات ولا الكلام المنسوخ، واللي كان محفوظ قبل كده اتمسح.",
-        "📖 شرح للبرنامج خطوة بخطوة - تلاقيه تاني من القايمة اللي جنب الساعة: شرح البرنامج.",
-    ]),
-    ("1.0.27", [
-        "↩️ رجّعنا طريقة كتابة الترجمة القديمة، عشان الإصدار اللي فات كان بيخلّي Alt+1 يقف بعد شوية.",
-    ]),
-    ("1.0.25", [
-        "📋 جديد: نسخ كلام من الشاشة - دوس Alt+4 وحدد بالماوس أي حتة فيها كلام، والكلام هيتنسخ "
-        "وتلصقه بـ Ctrl+V. (العربي محتاج قارئ العربي في ويندوز - الشرح في زرار ؟ في الإعدادات)",
-        "🌐 البرنامج والعداد بقوا بيفتحوا عادي حتى لو النت فاصل (الترجمة بس اللي بتستنى النت).",
-        "⏱️ أيقونة \"يلا نشتغل\" بقت بتتعمل على الديسكتوب لوحدها لو مش موجودة.",
-    ]),
-    ("1.0.24", [
-        "⏱️ العداد بقى بيعد الرسالة لما تبعتها بزرار OK اللي في شريط الكتابة (مش بس Enter والسهم الأخضر).",
-        "⏱️ العداد بقى بيبص على الشاشة لحظة الإرسال بالظبط، فمبقاش بيفوّت أول رسالة بعد الترجمة.",
-        "⏱️ الرسايل الطويلة بقت بتتعد عادي (الكلام المكتوب في الخانة كان بيلخبط الكشف).",
-        "🛡️ منع إرسال العربي بقى بيمنع زرار OK كمان.",
-        "📝 سجل للعداد work_counter_log.txt: كل رسالة اتعدّت ولا لأ وليه (من غير نص الرسايل).",
-    ]),
-    ("1.0.23", [
-        "🗽 أسلوب ترجمة جديد street: لغة الشارع الأمريكي (yo bro, ngl, fr, no cap, bet...).",
-        "🎮 أسلوب ترجمة جديد street+gamer: خليط بين لغة الشارع ولغة الجيمرز (yo bro, gg, rn, omw...).",
-        "🔁 تختارهم من نفس مكان أسلوب الترجمة (Tone) في الشاشة الرئيسية أو القايمة اللي جنب الساعة. "
-        "بيشتغلوا مع محركات الذكاء الاصطناعي (زي Gemini).",
-        "🚫 الأسلوبين دول عمرهم ما بيزوّدوا شتايم من عندهم، وبيحافظوا على المعنى والأرقام.",
-    ]),
-    ("1.0.22", [
-        "🛡️ منع إرسال العربي: في اللعبة لو دوست Enter أو سهم الإرسال والكلام لسه عربي، "
-        "الرسالة مش هتتبعت. هتسمع صوت تنبيه والبرنامج هيترجم لوحده، ودوس Enter تاني عشان تتبعت.",
-        "🔢 الأرقام بقت بتتترجم صح: الأرقام 1 و 2 و 3 كانت بتضيع من الجملة (مثلاً 25 بقت 5) "
-        "وكان بيفضل حرف عربي بعد الترجمة. اتصلّحت.",
-        "🧹 خيار جديد: امسح خانة الكتابة كلها (Ctrl+A) قبل كتابة الترجمة - عمره ما هيسيب حرف عربي.",
-        "⚙️ تبويب جديد في الإعدادات اسمه Game: تشغّل وتقفل الحاجات دي وتختار البرامج اللي تشتغل فيها "
-        "(المحاكي متعلّم عليه من الأول).",
-        "⏱️ الرسالة اللي اتمنعت مش بتتعد في \"يلا نشتغل\".",
-    ]),
-    ("1.0.21", [
-        "⏱️ \"يلا نشتغل\" بقى برنامج لوحده بأيقونة ساعة خضرا على الديسكتوب - تفتحه وتقفله "
-        "من غير المترجم.",
-        "🇸🇦 العداد بقى بيعد في نسخة اللعبة العربي (السهم على الشمال).",
-        "✅ العداد مبقاش بيعد زراير المهام الخضرا - بيعد بس لما تكون كتبت حاجة.",
-    ]),
-]
-
-
-def _show_whats_new(parent=None):
-    """The 'What's new' window (newest version on top)."""
-    try:
-        win = tk.Toplevel(parent or _root)
-        win.title(f"إيه الجديد - v{APP_VERSION}")
-        win.resizable(False, True)
-        win.geometry("470x520")
-        tk.Label(win, text=f"🎉 اتحدّث البرنامج لـ {APP_VERSION}", font=("Segoe UI", 15, "bold"),
-                 anchor="e", justify="right").pack(fill="x", padx=16, pady=(14, 2))
-        tk.Label(win, text="ده اللي جديد:", font=("Segoe UI", 10), fg="gray",
-                 anchor="e").pack(fill="x", padx=16)
-        body = tk.Text(win, wrap="word", font=("Segoe UI", 11), relief="flat", height=18,
-                       padx=10, pady=8, cursor="arrow")
-        body.tag_configure("rtl", justify="right", spacing1=3, spacing3=7)
-        body.tag_configure("head", justify="right", font=("Segoe UI", 12, "bold"), spacing1=10, spacing3=4)
-        for index, (version, items) in enumerate(WHATS_NEW):
-            title = f"الإصدار {version}" + ("  (الجديد)" if index == 0 else "")
-            body.insert("end", title + "\n", "head")
-            for item in items:
-                body.insert("end", item + "\n", "rtl")
-        body.config(state="disabled")
-        body.pack(fill="both", expand=True, padx=12, pady=(8, 4))
-        ok = tk.Button(win, text="تمام", width=14, command=win.destroy)
-        _style_button(ok, "accent")
-        ok.pack(pady=(4, 12), ipady=3)
-        _theme_apply_to(win)
-        _set_dark_titlebar(win, _theme_name == "dark")
-        win.lift()
-        win.focus_force()
-    except Exception as e:
-        safe_print(f"[WARNING] Could not show 'What's new': {e}")
-
-
-# =========================================================================
 # 1.0.28: first-run guide ("شرح البرنامج")
 # Shown ONCE to everybody after this update, then to every new install.
 # Re-open it any time from the tray menu or Settings > Advanced.
@@ -9529,32 +9670,39 @@ _onboarding_window = None
 def _onboarding_pages():
     k = lambda key: (key or "").upper() or "-"
     return [
-        ("أهلًا بيك في YallaTeam 👋",
-         "البرنامج ده بيترجملك وانت بتكتب في أي برنامج، وخصوصًا شات اللعبة على BlueStacks.\n\n"
-         "بتكتب عربي عادي، والبرنامج يمسحه ويكتب مكانه الترجمة بالإنجليزي "
-         "(أو اللغة اللي تختارها). وبيترجملك كمان رسايل الناس لعربي، بأي لغة كانت.\n\n"
-         "دوس \"التالي\" وفي دقيقة هتعرف كل حاجة."),
-        ("الاختصارات ⌨️",
-         f"• {k(_trigger_key)}: اكتب رسالتك عربي ودوس {k(_trigger_key)}، العربي يتمسح والترجمة تتكتب مكانه.\n\n"
-         f"• {k(_popup_trigger_key)}: يشغّل أو يقفل الترجمة التلقائية. وهي شغالة، أي كلام تنسخه "
-         "بأي لغة هتظهرلك ترجمته العربي في نافذة صغيرة جنب الماوس.\n\n"
-         f"• {k(_select_trigger_key)}: حدّد أي كلام بالماوس ودوس {k(_select_trigger_key)}، يتترجم مكانه.\n\n"
-         f"• {k(_ocr_trigger_key)}: حدّد حتة من الشاشة بالماوس، والكلام اللي فيها يتنسخ وتلصقه بـ Ctrl+V."),
-        ("الإعدادات ⚙️",
-         "• المحرك: عشان أحسن ترجمة استخدم Gemini وحط مفتاحه في الإعدادات.\n\n"
-         "• اللغة: اختار اللغة اللي عايز تترجم كلامك ليها.\n\n"
-         "• الأسلوب: عادي، رسمي، gamer، street... ده بيغيّر شكل كلامك انت وهو طالع بس. "
-         "الترجمة اللي بتقراها بتيجي دايمًا بالعربي المصري البسيط.\n\n"
-         "تقدر تفتح الإعدادات من الزرار اللي تحت."),
-        ("في اللعبة 🎮",
-         "• منع إرسال العربي: لو دوست Enter أو سهم الإرسال والكلام لسه عربي، الرسالة مش هتتبعت، "
-         "والبرنامج هيترجمها لوحده. دوس Enter تاني وهتتبعت. (من تبويب Game في الإعدادات)\n\n"
-         "• يلا نشتغل ⏱️: أيقونة الساعة اللي على الديسكتوب. تايمر للشغل، وبيعد الرسايل اللي بتبعتها في الشات."),
-        ("جاهز ✅",
-         "البرنامج شغّال دلوقتي جنب الساعة، تحت على اليمين.\n\n"
-         "كليك يمين على أيقونته وهتلاقي الإعدادات، وتشغيل أو إيقاف البرنامج، "
-         "و\"شرح البرنامج\" لو حبيت تشوف الشرح ده تاني.\n\n"
-         "يلا بينا 💪"),
+        (L("أهلًا بيك في YallaTeam 👋", "Welcome to YallaTeam 👋"),
+         L("اكتب عربي في أي برنامج، وخصوصًا شات اللعبة، والبرنامج يحط الترجمة مكانه.\n\n"
+           "وبيترجملك رسايل الناس لعربي، بأي لغة كانت.\n\n"
+           "دوس «التالي» وفي دقيقة هتعرف كل حاجة.",
+           "Type Arabic in any program, especially the game chat, and the translation takes its place.\n\n"
+           "It also translates other people's messages into Arabic, from any language.\n\n"
+           "Press 'Next' and you will know everything in a minute.")),
+        (L("الاختصارات ⌨️", "The keys ⌨️"),
+         L(f"• {k(_trigger_key)}: اكتب رسالتك عربي ودوس عليه، الترجمة تتحط مكانها.\n\n"
+           f"• {k(_popup_trigger_key)}: يشغّل أو يقفل ترجمة أي حاجة تنسخها.\n\n"
+           f"• {k(_select_trigger_key)}: حدد أي كلام بالماوس ودوس عليه، يتترجم مكانه.\n\n"
+           f"• {k(_ocr_trigger_key)}: حدد حتة من الشاشة، والكلام اللي فيها يتنسخ.",
+           f"• {k(_trigger_key)}: type your message in Arabic and press it; the translation takes its place.\n\n"
+           f"• {k(_popup_trigger_key)}: turns the translation of anything you copy on or off.\n\n"
+           f"• {k(_select_trigger_key)}: select any text with the mouse and press it; it is translated in place.\n\n"
+           f"• {k(_ocr_trigger_key)}: drag a box on the screen and the text inside it is copied.")),
+        (L("الإعدادات ⚙️", "Settings ⚙️"),
+         L("• المحرك: أحسن ترجمة مع Gemini. حط مفتاحه من الإعدادات ← الترجمة.\n\n"
+           "• الأسلوب واللغة والعربي (عامية أو فصحى): من الشاشة الرئيسية على طول.\n\n"
+           "• مش فاهم إعداد؟ اقف بالماوس على اسمه والشرح يظهر.",
+           "• Engine: Gemini gives the best translation. Add its key in Settings > Translation.\n\n"
+           "• Tone, language and Arabic style: right on the main window.\n\n"
+           "• Not sure what a setting does? Rest the mouse on its name.")),
+        (L("في اللعبة 🎮", "In the game 🎮"),
+         L("• منع إرسال العربي: لو دوست Enter والكلام لسه عربي، مش هيتبعت. البرنامج يترجمه، ودوس Enter تاني.\n\n"
+           "• يلا نشتغل: أيقونة الساعة على الديسكتوب. تايمر للشغل، وبيعد رسايلك ويكتبها في نوت بالتاريخ والوقت.",
+           "• Block sending Arabic: if you press Enter while the text is still Arabic, it is not sent. It gets "
+           "translated, then you press Enter again.\n\n"
+           "• Yalla Work: the clock icon on the desktop. A work timer that counts your messages and writes them "
+           "to a note with the date and time.")),
+        (L("جاهز ✅", "Ready ✅"),
+         L("البرنامج شغّال جنب الساعة.\n\nتقدر تفتح الشرح ده تاني من الإعدادات ← متقدم.\n\nيلا بينا 💪",
+           "The program is running next to the clock.\n\nOpen this guide again from Settings > Advanced.\n\nLet's go 💪")),
     ]
 
 
@@ -9573,18 +9721,18 @@ def _show_onboarding(parent=None, on_close=None):
         pages = _onboarding_pages()
         win = tk.Toplevel(parent or _root)
         _onboarding_window = win
-        win.title("شرح البرنامج - YallaTeam")
+        win.title(L("شرح البرنامج - YallaTeam", "YallaTeam guide"))
         win.resizable(False, False)
         win.geometry("520x470")
         state = {"i": 0, "closed": False}
 
-        title = tk.Label(win, font=("Segoe UI", 16, "bold"), anchor="e", justify="right")
+        title = tk.Label(win, font=("Segoe UI", 16, "bold"), anchor=START_ANCHOR, justify=START)
         title.pack(fill="x", padx=20, pady=(18, 6))
-        body = tk.Label(win, font=("Segoe UI", 11), anchor="ne", justify="right", wraplength=470)
+        body = tk.Label(win, font=("Segoe UI", 11), anchor="ne" if UI_RTL else "nw", justify=START)
         body.pack(fill="both", expand=True, padx=20)
         extra = tk.Frame(win)
         extra.pack(fill="x", padx=20)
-        settings_btn = tk.Button(extra, text="افتح الإعدادات", width=16,
+        settings_btn = tk.Button(extra, text=L("افتح الإعدادات", "Open Settings"), width=16,
                                  command=lambda: _open_settings_window())
         _style_button(settings_btn, "neutral")
         step = tk.Label(win, font=("Segoe UI", 9), fg="gray")
@@ -9611,14 +9759,14 @@ def _show_onboarding(parent=None, on_close=None):
             state["i"] = i
             t, b = pages[i]
             title.config(text=t)
-            body.config(text=b)
+            body.config(text=_wrap(b, ("Segoe UI", 11), 470))
             step.config(text=f"{i + 1} / {len(pages)}")
             back_btn.config(state="normal" if i > 0 else "disabled")
             last = i == len(pages) - 1
-            next_btn.config(text="ابدأ" if last else "التالي")
-            skip_btn.pack_forget() if last else skip_btn.pack(side="left")
+            next_btn.config(text=L("ابدأ", "Start") if last else L("التالي", "Next"))
+            skip_btn.pack_forget() if last else skip_btn.pack(side=END)
             if i == 2:
-                settings_btn.pack(anchor="e", pady=(0, 4))
+                settings_btn.pack(anchor=START_ANCHOR, pady=(0, 4))
             else:
                 settings_btn.pack_forget()
 
@@ -9629,14 +9777,14 @@ def _show_onboarding(parent=None, on_close=None):
                 show(state["i"] + 1)
 
         # Right-to-left: "next" on the left, "back" on the right.
-        next_btn = tk.Button(nav, text="التالي", width=12, command=nxt)
+        next_btn = tk.Button(nav, text=L("التالي", "Next"), width=12, command=nxt)
         _style_button(next_btn, "primary")
-        next_btn.pack(side="left", padx=(0, 6))
-        skip_btn = tk.Button(nav, text="تخطي", width=10, command=close)
+        next_btn.pack(side=END, padx=3)
+        skip_btn = tk.Button(nav, text=L("تخطي", "Skip"), width=10, command=close)
         _style_button(skip_btn, "neutral")
-        back_btn = tk.Button(nav, text="السابق", width=12, command=lambda: show(max(0, state["i"] - 1)))
+        back_btn = tk.Button(nav, text=L("السابق", "Back"), width=12, command=lambda: show(max(0, state["i"] - 1)))
         _style_button(back_btn, "neutral")
-        back_btn.pack(side="right")
+        back_btn.pack(side=START)
 
         win.protocol("WM_DELETE_WINDOW", close)
         show(0)
@@ -9653,10 +9801,9 @@ def _show_onboarding(parent=None, on_close=None):
                 pass
 
 
-def _maybe_show_whats_new():
-    """First start after an update. 1.0.35: NO "What's new" window any more - new things carry a small
-    red tag instead (see _new_tag). The list is still one click away in Settings. A brand-new install
-    still gets the short guide once."""
+def _first_start_steps():
+    """After an update nothing pops up: new things carry a small red tag (see _new_tag).
+    A brand-new install gets the short guide once."""
     try:
         seen = str(_load_config().get("last_seen_version", "") or "")
     except Exception:
@@ -9669,13 +9816,6 @@ def _maybe_show_whats_new():
         guide_done = True
     if not guide_done:
         _show_onboarding(on_close=None)
-
-
-def _version_tuple(text: str):
-    try:
-        return tuple(int(p) for p in str(text).strip().lstrip("vV").split("."))
-    except Exception:
-        return (0,)
 
 
 # =========================================================================
@@ -9714,6 +9854,7 @@ def _guard_pending_arabic() -> bool:
         return False
     if _busy:
         return True
+    _sync_buffer_window()
     text = _buffer
     if not text or not ARABIC_CHAR_PATTERN.search(text):
         return False
@@ -9770,7 +9911,7 @@ def _guard_after_block(kind: str, snapshot: str):
     now = time.monotonic()
     if now - _guard_last_notice > GUARD_NOTICE_EVERY_SECONDS:
         _guard_last_notice = now
-        _notify("لسه مترجمتش!", "الرسالة متبعتتش لأنها عربي - بترجمها دلوقتي، وبعدين دوس Enter تاني.")
+        _notify(L("لسه مترجمتش!", "Not translated yet!"), L("الرسالة متبعتتش لأنها عربي - بترجمها دلوقتي، وبعدين دوس Enter تاني.", "The message was not sent because it is Arabic. It is being translated now - press Enter again."))
     _ui_call(_log_event, "WARN", "Blocked: Arabic message not sent",
              "The chat box still held untranslated Arabic.", "It is being translated now - press Enter again to send.")
     if not snapshot or not ARABIC_CHAR_PATTERN.search(snapshot):
@@ -9877,24 +10018,12 @@ def _build_tray_icon():
     menu = pystray.Menu(
         # default=True -> this is what a left-click/double-click on the
         # tray icon runs, so the window comes back the way people expect.
-        pystray.MenuItem("Show window", _tray_show_window, default=True),
-        pystray.MenuItem("Retry last translation", _tray_retry),
-        pystray.MenuItem("Restart program", _tray_restart),
+        pystray.MenuItem(L("إظهار", "Show"), _tray_show_window, default=True),
+        pystray.MenuItem(L("الترجمة شغّالة", "Translation on"), _tray_toggle_enabled, checked=_tray_is_enabled),
+        pystray.MenuItem(L("منع إرسال العربي", "Block sending Arabic"), _toggle_guard, checked=_tray_is_guard),
+        pystray.MenuItem(L("الإعدادات", "Settings"), _tray_open_settings),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Enabled", _tray_toggle_enabled, checked=_tray_is_enabled),
-        pystray.MenuItem("Block Arabic sending - منع إرسال العربي", _toggle_guard, checked=_tray_is_guard),
-        pystray.MenuItem("Engine", pystray.Menu(_tray_engine_items)),
-        pystray.MenuItem("Tone", pystray.Menu(_tray_tone_items)),
-        pystray.MenuItem("Arabic - العربي", pystray.Menu(_tray_arabic_style_items)),
-        pystray.MenuItem("Dark mode", _tray_toggle_theme, checked=_tray_is_dark),
-        pystray.MenuItem("Auto EN -> AR popup (on copy)", _tray_toggle_popup_auto_mode, checked=_tray_is_popup_auto_mode),
-        pystray.MenuItem("Start with Windows", _tray_toggle_startup, checked=_tray_is_startup_enabled),
-        pystray.MenuItem("Copy text from screen - نسخ كلام من الشاشة",
-                         lambda icon, item: _on_ocr_trigger_pressed()),
-        pystray.MenuItem("Settings...", _tray_open_settings),
-        pystray.MenuItem("Guide - شرح البرنامج", lambda icon, item: _ui_call(_show_onboarding)),
-        pystray.MenuItem("Check for updates", lambda icon, item: _check_for_update_manual()),
-        pystray.MenuItem("Exit", _tray_exit),
+        pystray.MenuItem(L("خروج", "Exit"), _tray_exit),
     )
     return pystray.Icon("yalla_team_eg", _make_tray_image(), APP_NAME, menu)
 
@@ -9924,11 +10053,13 @@ class _ThemedMessageBox:
                 pass
         return None
 
-    def _show(self, kind: str, title, message, parent=None, ask: bool = False):
-        title, message = str(title), str(message)
+    def _show(self, kind: str, title, message, parent=None, ask: bool = False, entry: str = None):
+        title, message = T(str(title)), T(str(message))
 
         # Before the main window exists (startup errors) fall back to Windows' own dialog.
         if _root is None:
+            if entry is not None:
+                return None
             if ask:
                 return _tk_messagebox.askyesno(title, message)
             native = {"info": _tk_messagebox.showinfo, "warning": _tk_messagebox.showwarning,
@@ -9940,12 +10071,12 @@ class _ThemedMessageBox:
             "info": ("i", pal["info"]), "warning": ("!", pal["warn"]),
             "error": ("✕", pal["error"]), "question": ("?", pal["info"]),
         }.get(kind, ("i", pal["info"]))
-        result = {"value": False if ask else "ok"}
+        result = {"value": None if entry is not None else (False if ask else "ok")}
 
         owner = self._pick_owner(parent)
         win = tk.Toplevel(_root)
         win.withdraw()
-        win.title(title)
+        win.title(_unbidi(title))
         win.configure(bg=pal["bg"])
         win.resizable(False, False)
         win.attributes("-topmost", True)
@@ -9967,9 +10098,18 @@ class _ThemedMessageBox:
         icon = tk.Canvas(body, width=40, height=40, bg=pal["bg"], highlightthickness=0)
         icon.create_oval(2, 2, 38, 38, fill=color, outline="")
         icon.create_text(20, 20, text=glyph, fill="white", font=("Segoe UI", 15, "bold"))
-        icon.pack(side="left", anchor="n", padx=(0, 14))
-        tk.Label(body, text=message, bg=pal["bg"], fg=pal["fg"], font=("Segoe UI", 10),
-                 justify="left", anchor="w", wraplength=400).pack(side="left", fill="both", expand=True)
+        if entry is None:
+            icon.pack(side=START, anchor="n", padx=(14, 0) if UI_RTL else (0, 14))
+        tk.Label(body, text=_wrap(message, ("Segoe UI", 10), 400), bg=pal["bg"], fg=pal["fg"], font=("Segoe UI", 10),
+                 justify=START, anchor=START_ANCHOR).pack(side="top" if entry is not None else START,
+                                                          fill="both", expand=True)
+        entry_var = tk.StringVar(value=entry or "")
+        entry_box = None
+        if entry is not None:
+            entry_box = tk.Entry(body, textvariable=entry_var, font=("Segoe UI", 11), width=34, bg=pal["field"],
+                                 fg=pal["fg"], insertbackground=pal["fg"], justify=START)
+            entry_box.pack(side="top", fill="x", pady=(8, 0), ipady=4)
+            entry_box.select_range(0, "end")
 
         tk.Frame(win, height=1, bg=pal["border"]).pack(fill="x")
         buttons = tk.Frame(win, bg=pal["bg"])
@@ -9984,15 +10124,22 @@ class _ThemedMessageBox:
                 activebackground=pal["button_active"], activeforeground=pal["fg"],
                 command=lambda: finish(value))
 
-        if ask:
-            no_button = make_button("No", False, False)
-            no_button.pack(side="right")
-            yes_button = make_button("Yes", True, True)
-            yes_button.pack(side="right", padx=(0, 8))
+        if entry is not None:
+            no_button = make_button(L("إلغاء", "Cancel"), None, False)
+            no_button.pack(side=END)
+            yes_button = make_button(L("تمام", "OK"), None, True)
+            yes_button.config(command=lambda: finish(entry_var.get()))
+            yes_button.pack(side=END, padx=8)
+            default_button, cancel_value = yes_button, None
+        elif ask:
+            no_button = make_button(L("لأ", "No"), False, False)
+            no_button.pack(side=END)
+            yes_button = make_button(L("أيوه", "Yes"), True, True)
+            yes_button.pack(side=END, padx=8)
             default_button, cancel_value = yes_button, False
         else:
-            ok_button = make_button("OK", "ok", True)
-            ok_button.pack(side="right")
+            ok_button = make_button(L("تمام", "OK"), "ok", True)
+            ok_button.pack(side=END)
             default_button, cancel_value = ok_button, "ok"
 
         win.bind("<Return>", lambda e: default_button.invoke())
@@ -10018,7 +10165,7 @@ class _ThemedMessageBox:
         _set_dark_titlebar(win, _theme_name == "dark")
         win.lift()
         win.focus_force()
-        default_button.focus_set()
+        (entry_box or default_button).focus_set()
         try:
             win.wait_visibility()
             win.grab_set()
@@ -10035,6 +10182,10 @@ class _ThemedMessageBox:
 
     def showerror(self, title, message, **kwargs):
         return self._show("error", title, message, kwargs.get("parent"))
+
+    def askstring(self, title, message, initialvalue="", parent=None):
+        """A one-line text question. None = cancelled."""
+        return self._show("question", title, message, parent, ask=True, entry=str(initialvalue or ""))
 
     def askyesno(self, title, message, **kwargs):
         return self._show("question", title, message, kwargs.get("parent"), ask=True)
@@ -10074,7 +10225,7 @@ def _show_update_banner(latest: str, url: str, notes: str):
     if _update_banner is None or _update_banner_dismissed == latest:
         return
     try:
-        _update_banner_label.config(text=f"🔔  New version {latest} is available  -  click here to update")
+        _update_banner_label.config(text=L(f"🔔  في نسخة جديدة {latest} - دوس هنا للتحديث", f"🔔  Version {latest} is available - click here to update"))
         if not _update_banner_visible:
             _update_banner.pack(fill="x", after=_update_banner_anchor)
             _update_banner_visible = True
@@ -10166,12 +10317,11 @@ def _check_for_update(manual: bool = False):
 def _offer_update(latest: str, url: str, notes: str):
     """Ask the user whether to install the new version. Tk main thread only."""
     global _update_declined_version
-    message = f"A new version is available: {latest}\n(you have {APP_VERSION})\n"
+    message = L(f"في نسخة جديدة: {latest}\n(انت على {APP_VERSION})\n",
+                f"A new version is available: {latest}\n(you have {APP_VERSION})\n")
     if notes:
-        message += f"\nWhat's new:\n{notes}\n"
-    message += ("\nDownload and install it now?\n"
-                "The program will close and the installer will open.\n\n"
-                "فيه نسخة جديدة، تحمّلها وتثبّتها دلوقتي؟")
+        message += L(f"\nالجديد:\n{notes}\n", f"\nWhat's new:\n{notes}\n")
+    message += (L("\nتحمّلها وتثبّتها دلوقتي؟\nالبرنامج هيقفل ويفتح لوحده بعد التحديث.", "\nDownload and install it now?\nThe program will close and open again by itself."))
     if messagebox.askyesno("Update available", message):
         threading.Thread(target=_download_and_install_update, args=(url, latest), daemon=True).start()
     else:
@@ -10193,17 +10343,17 @@ def _show_update_progress(latest: str):
     global _update_progress_win, _update_progress_bar, _update_progress_label
     try:
         win = tk.Toplevel(_root)
-        win.title("Updating")
+        win.title(L("بيحدّث", "Updating"))
         win.geometry("380x140")
         win.resizable(False, False)
         win.transient(_root)
         win.protocol("WM_DELETE_WINDOW", _update_cancel_event.set)
-        tk.Label(win, text=f"Downloading version {latest}...", font=("Arial", 11, "bold")).pack(pady=(14, 4))
+        tk.Label(win, text=L(f"بينزّل نسخة {latest}...", f"Downloading version {latest}..."), font=("Arial", 11, "bold")).pack(pady=(14, 4))
         bar = ttk.Progressbar(win, orient="horizontal", length=330, mode="determinate", maximum=100)
         bar.pack(pady=4)
-        label = tk.Label(win, text="Starting...", font=("Arial", 9))
+        label = tk.Label(win, text=L("بيبدأ...", "Starting..."), font=("Arial", 9))
         label.pack()
-        ttk.Button(win, text="Cancel", command=_update_cancel_event.set).pack(pady=8)
+        ttk.Button(win, text=L("إلغاء", "Cancel"), command=_update_cancel_event.set).pack(pady=8)
         _update_progress_win, _update_progress_bar, _update_progress_label = win, bar, label
     except Exception as e:
         safe_print(f"[INFO] Could not show the update window: {e}")
@@ -10387,9 +10537,7 @@ def _offer_browser_download(url: str):
     try:
         if messagebox.askyesno(
                 "Update",
-                "Automatic download failed.\n"
-                "Open the download link in your browser instead?\n\n"
-                "فشل التحميل التلقائي، تفتح رابط التحميل في المتصفح؟"):
+                L("التحميل التلقائي فشل.\nتفتح رابط التحميل في المتصفح؟", "The automatic download failed.\nOpen the download link in your browser instead?")):
             webbrowser.open(url)
     except Exception as e:
         safe_print(f"[INFO] Could not open the browser fallback: {e}")
@@ -10595,7 +10743,8 @@ def main():
     _guard_start()   # block sending untranslated Arabic in the game (Settings > Game)
     _refresh_usage(force=True)
     threading.Thread(target=_scrub_log_text_once, daemon=True).start()   # 1.0.28
-    _root.after(1500, _maybe_show_whats_new)   # first start after an update: "What's new"
+    threading.Thread(target=_translate_ahead_loop, daemon=True, name="translate-ahead").start()
+    _root.after(1500, _first_start_steps)   # a new install: the short guide, once
     threading.Thread(target=_ensure_counter_shortcut, daemon=True).start()   # once: "يلا نشتغل" icon
     _root.after(5000, _schedule_update_checks)  # first update check ~5s after launch
 
@@ -10646,16 +10795,6 @@ def main():
             counts_as_failure=False,
         )
 
-    if _tone_trigger_key:
-        saved_tone_key = _tone_trigger_key
-        if not _register_tone_hotkey(saved_tone_key):
-            _report_problem(
-                "Tone key unavailable",
-                cause=f"'{saved_tone_key.upper()}' could not be registered as the tone-switch key.",
-                quick_fix="Open Settings > Advanced and choose a different key (or leave it empty).",
-                action=ACTION_SETTINGS,
-                counts_as_failure=False,
-            )
 
     _ai_warmup_soon(force=True)   # 1.0.38: open the Gemini/Claude connection while the program starts
 
@@ -10773,19 +10912,19 @@ def _counter_confirm_exit():
         parent = _work_win if _work_win is not None and _work_win.winfo_exists() else None
     except tk.TclError:
         parent = None
-    if messagebox.askyesno(COUNTER_APP_NAME, "تقفل العدّاد خالص؟\n\nطول ما هو مقفول الرسايل مش هتتعد "
-                                             "(الوقت والعدد المحفوظ مش هيضيعوا).", parent=parent):
+    if messagebox.askyesno(COUNTER_TITLE, L("تقفل العدّاد خالص؟\n\nطول ما هو مقفول الرسايل مش هتتعد "
+                                             "(الوقت والعدد المحفوظ مش هيضيعوا).", "Close the counter completely?\n\nWhile it is closed no messages are counted (the saved time and count are kept)."), parent=parent):
         _counter_exit()
 
 
 def _build_counter_tray_icon():
     menu = pystray.Menu(
-        pystray.MenuItem("إظهار", lambda icon, item: _ui_call(_work_open_window), default=True),
-        pystray.MenuItem("تصغير (الوقت والعدد بس)", lambda icon, item: _ui_call(_work_mini_show)),
+        pystray.MenuItem(L("إظهار", "Show"), lambda icon, item: _ui_call(_work_open_window), default=True),
+        pystray.MenuItem(L("تصغير (الوقت والعدد بس)", "Small box (time and count only)"), lambda icon, item: _ui_call(_work_mini_show)),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("خروج", lambda icon, item: _ui_call(_counter_confirm_exit)),
+        pystray.MenuItem(L("خروج", "Exit"), lambda icon, item: _ui_call(_counter_confirm_exit)),
     )
-    return pystray.Icon("yalla_team_eg_counter", _make_clock_image(64), COUNTER_APP_NAME, menu)
+    return pystray.Icon("yalla_team_eg_counter", _make_clock_image(64), _unbidi(COUNTER_TITLE), menu)
 
 
 def _counter_set_app_id():
@@ -10818,13 +10957,14 @@ def _counter_main():
 
     _root = tk.Tk()
     _root.withdraw()                         # only the "يلا نشتغل" window is shown
-    _root.title(COUNTER_APP_NAME)
+    _root.title(_unbidi(COUNTER_TITLE))
     try:
         from PIL import ImageTk
         _root._clock_icons = [ImageTk.PhotoImage(_make_clock_image(n)) for n in (256, 64, 32, 16)]
         _root.iconphoto(True, *_root._clock_icons)   # True = every window of this program
     except Exception as e:
         safe_print(f"[WARNING] Counter: could not set the window icon: {e}")
+    _apply_theme()                           # dark / light, same as the translator
     _pump_ui_queue()
     _start_single_instance_listener()        # a second launch brings the window back
     _work_start_feature()                    # load the saved timer, start the counter + the tick
