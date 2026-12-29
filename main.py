@@ -265,7 +265,7 @@ COUNTER_APP_USER_MODEL_ID = "YallaTeamEG.WorkCounter"   # must match the install
 #   {"version": "1.0.1", "url": "https://github.com/.../YallaTeam_Setup.exe",
 #    "notes": "optional: what is new"}
 # ---------------------------------------------------------------------
-APP_VERSION = "1.0.40"
+APP_VERSION = "1.0.41"
 UPDATE_INFO_URL = "https://raw.githubusercontent.com/hossamadel00-ui/yalla-team-eg/main/version.json"
 UPDATE_CHECK_TIMEOUT_SECONDS = 10
 UPDATE_DOWNLOAD_TIMEOUT_SECONDS = 60
@@ -1675,7 +1675,11 @@ def _forget_emulator_cache():
 
 # 1.0.38: Android emulators keep their OWN clipboard and copy Windows' clipboard into it a moment
 # later. Pasting at once (or putting the old clipboard back at once) made them paste the OLD text.
-EMULATOR_PASTE_WAIT = 0.2        # seconds between "translation on the clipboard" and Ctrl+V
+# 1.0.41: the clipboard is only touched AFTER the last Backspace, and Ctrl+V always waits this long. (1.0.39
+# put the translation there during the erasing and pasted at once: the emulator then often ignored the paste.)
+EMULATOR_PASTE_WAIT = 0.25       # seconds between "translation on the clipboard" and Ctrl+V
+REPASTE_SECONDS = 30             # the key pressed again with nothing typed: paste the last translation again
+_last_paste = {"text": "", "hwnd": 0, "at": 0.0}
 EMULATOR_RESTORE_AFTER = 1.5     # seconds before the old clipboard is put back (in the background)
 _paste_generation = [0]
 _paste_failed_reason = [""]
@@ -2648,6 +2652,8 @@ def _on_key_event(event):
 
     # Any of the reset keys: clear the buffer, nothing to translate
     if name in RESET_KEYS:
+        if name in ("enter", "esc"):
+            _last_paste["text"] = ""               # sent or closed: nothing to paste again
         with _buffer_lock:
             _buffer = ""
         if DEBUG_MODE:
@@ -3905,14 +3911,6 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
             result["error"] = e
             return
         result["waited"] = time.monotonic() - asked
-        if is_emulator and result["text"]:
-            with prepare_lock:
-                if result.get("stopped"):
-                    return
-                try:
-                    result["prepared"] = _paste_prepare(result["text"], emulator=True)
-                except Exception:
-                    pass                # _put_text does it again the normal way
 
     def _ask_and_note():
         try:
@@ -3920,7 +3918,6 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
         finally:
             result["answer"] = _speed_answer()
 
-    prepare_lock = threading.Lock()
     worker = threading.Thread(target=_ask_and_note, daemon=True)
     worker.start()
     keys_before = _speed_job.get("stages", {}).get("keys", 0.0)
@@ -3929,12 +3926,6 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
     keys_during = _speed_job.get("stages", {}).get("keys", 0.0) - keys_before
     _speed_add("erase", time.monotonic() - began - keys_during)
     if stopped:
-        with prepare_lock:
-            result["stopped"] = True
-            prepared = result.get("prepared")
-        if prepared:
-            _paste_pending.update(text=None, previous=None)
-            _restore_clipboard(prepared["previous"])
         _typed_left[0] = arabic_sentence[:len(arabic_sentence) - erased]     # still in the box
         _report_keys_stopped(stopped)
         return
@@ -3963,7 +3954,10 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
 
     _working_set_text(L("جاري الكتابة", "Writing"))
     began = time.monotonic()
-    _put_text(translated_text, is_emulator, prepared=result.get("prepared"))
+    _wait_modifiers_released(10, target_hwnd)      # keys up, and the same window still in front
+    _put_text(translated_text, is_emulator)
+    if is_emulator:
+        _last_paste.update(text=translated_text, hwnd=target_hwnd, at=time.monotonic())
     _speed_add("paste", _speed_job.get("pasted", time.monotonic()) - began)
     times = _speed_end(app_name, is_emulator, result.get("answer"))
     if is_emulator:
@@ -3976,6 +3970,7 @@ def _translate_typed_buffer(arabic_sentence: str, app_name: str = ""):
 
 _MODIFIER_VKS = (0x12, 0x11, 0x10, 0x5B, 0x5C)      # ALT, Ctrl, Shift (left and right), both Windows keys
 KEYS_HELD_LIMIT = 3.0
+WINDOW_AWAY_LIMIT = 2.0
 
 
 def _modifiers_down() -> bool:
@@ -3997,10 +3992,20 @@ def _wait_modifiers_released(limit: float = KEYS_HELD_LIMIT, hwnd: int = 0) -> s
     the keys are really up. Returns "" when they are, "keys" if they stayed down for 'limit' seconds, or
     "window" if another window came to the front meanwhile."""
     began, told, waited = time.monotonic(), False, False
+    away = None                                    # since when another window is in front
     try:
         while True:
             if hwnd and _foreground_hwnd() != hwnd:
-                return "window"
+                # 1.0.41: a notification can take the front for a moment: only a real change stops the work
+                away = away or time.monotonic()
+                if time.monotonic() - away > WINDOW_AWAY_LIMIT:
+                    return "window"
+                time.sleep(0.01)
+                continue
+            if away:
+                away = None
+                time.sleep(0.05)                   # just came back: let it take the keyboard again
+                continue
             if not _modifiers_down():
                 if waited:
                     time.sleep(0.02)               # let the program see the key go up first
@@ -4111,6 +4116,22 @@ def _handle_trigger(typed_sentence: str):
         _job_lock.release()
 
 
+def _paste_again(hwnd: int) -> bool:
+    """1.0.41: nothing was typed since the last translation in this emulator window, and the key was pressed
+    again: the paste did not arrive, so do it once more. False = not that case."""
+    if (not _last_paste["text"] or _last_paste["hwnd"] != hwnd or not _foreground_is_emulator()
+            or time.monotonic() - _last_paste["at"] > REPASTE_SECONDS):
+        return False
+    _speed_job.clear()                             # not a translation: keep it out of the speed report
+    if _wait_modifiers_released(KEYS_HELD_LIMIT, hwnd):
+        return True
+    _put_text(_last_paste["text"], True)
+    _last_paste["at"] = time.monotonic()
+    safe_print("[OK] The last translation was pasted again.")
+    _append_log_to_file("INFO", "Last translation pasted again", "", "")
+    return True
+
+
 def _handle_trigger_inner(typed_sentence: str):
     """
     Runs on trigger key press. Prefers a MOUSE-SELECTED sentence over
@@ -4129,6 +4150,8 @@ def _handle_trigger_inner(typed_sentence: str):
                 and (_foreground_is_emulator() or (target_app or "").lower() in EMULATOR_EXES)):
             # 1.0.39: Arabic was just typed in an emulator - no need to ask "is something selected?" first.
             _translate_typed_or_keep(typed_sentence, target_app)
+            return
+        if not (typed_sentence or "").strip() and _paste_again(target_hwnd):
             return
         if typed_sentence and ARABIC_CHAR_PATTERN.search(typed_sentence):
             # 1.0.40: ask the engine right now; the keys and the selection are checked meanwhile.
@@ -6980,8 +7003,8 @@ def _log_event_on_main_thread(level: str, where: str, cause: str, quick_fix: str
             took = re.fullmatch(r"waited ([\d.]+) s(?:\|(\w+) ([\d.]+))?(?:\|by (\S+))?", quick_fix or "")
             by = RACE_MODELS.get(took.group(4), "") if took else ""
             slow = SPEED_STAGES.get(took.group(2)) if took else None
-            took = f"   ·   {took.group(1)}s" + (
-                L(f"   ·   الأبطأ: {slow[0]} {took.group(3)}s", f"   ·   slowest: {slow[1]} {took.group(3)}s")
+            took = L(f"   ·   {took.group(1)} ث", f"   ·   {took.group(1)}s") + (
+                L(f"   ·   الأبطأ: {slow[0]} ({took.group(3)} ث)", f"   ·   slowest: {slow[1]} {took.group(3)}s")
                 if slow and float(took.group(3)) >= 0.3 else "") + (f"   ·   {by}" if by else "") if took else ""
             widget.insert("1.0", _bidi(f"{stamp}{took}") + "\n", level)
             if int(widget.index("end-1c").split(".")[0]) > 1500:       # keep the window light
